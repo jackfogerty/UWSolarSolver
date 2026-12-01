@@ -22,7 +22,11 @@ import argparse
 from dataclasses import replace
 import json
 from pathlib import Path
+import sys
 from typing import Any, Dict, List, Optional
+
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import numpy as np
 import pandas as pd
@@ -34,11 +38,15 @@ from model import MicrogridSolution, solve_microgrid
 
 def _ensure_results_dir() -> Path:
     config.RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    config.RESULTS_INPUTS_DIR.mkdir(parents=True, exist_ok=True)
+    config.RESULTS_DISPATCH_DIR.mkdir(parents=True, exist_ok=True)
     return config.RESULTS_DIR
 
 
 def _export_input_summaries(data: MicrogridData, out_dir: Path) -> None:
-    """Export hourly, monthly, and historical HOEP summary tables to `results/`."""
+    """Export hourly, monthly, and historical HOEP summary tables to `results/inputs/`."""
+    inputs_dir = out_dir / "inputs"
+    inputs_dir.mkdir(parents=True, exist_ok=True)
     df = data.calendar.copy()
     df["demand_kw"] = data.demand_kw
     df["pv_s1_pct"] = data.pv_cf[:, 0] * 100.0
@@ -79,7 +87,7 @@ def _export_input_summaries(data: MicrogridData, out_dir: Path) -> None:
                 "tou_avg_cad_kwh": float(grp["tou_price"].mean()),
             }
         )
-    pd.DataFrame(hourly_rows).to_csv(out_dir / "input_hourly_profile.csv", index=False)
+    pd.DataFrame(hourly_rows).to_csv(inputs_dir / "input_hourly_profile.csv", index=False)
 
     # Monthly (1..12) profile percentiles
     monthly_rows = []
@@ -100,10 +108,10 @@ def _export_input_summaries(data: MicrogridData, out_dir: Path) -> None:
                 "hoep_latest_cad_kwh": float(grp["hoep_latest_price"].mean()),
             }
         )
-    pd.DataFrame(monthly_rows).to_csv(out_dir / "input_monthly_profile.csv", index=False)
+    pd.DataFrame(monthly_rows).to_csv(inputs_dir / "input_monthly_profile.csv", index=False)
 
     if data.monthly_hoep_df is not None:
-        data.monthly_hoep_df.to_csv(out_dir / "input_hoep_historical.csv", index=False)
+        data.monthly_hoep_df.to_csv(inputs_dir / "input_hoep_historical.csv", index=False)
 
 
 def _solution_to_record(
@@ -241,7 +249,7 @@ def run_core_experiments(data: MicrogridData, out_dir: Path) -> pd.DataFrame:
     )
     records.append(rec)
     solutions["optimal_base_relaxed"] = sol
-    _save_dispatch_sample(sol, data, out_dir / "dispatch_base_summer_week.csv", hours_range=(summer_week_start, summer_week_end))
+    _save_dispatch_sample(sol, data, out_dir / "dispatch" / "dispatch_base_summer_week.csv", hours_range=(summer_week_start, summer_week_end))
 
     rec, sol = _run_and_log(
         "optimal_base_full_milp",
@@ -267,7 +275,7 @@ def run_core_experiments(data: MicrogridData, out_dir: Path) -> pd.DataFrame:
         ),
     )
     records.append(rec)
-    _save_dispatch_sample(sol, data, out_dir / "dispatch_forced_bess_summer_week.csv", hours_range=(summer_week_start, summer_week_end))
+    _save_dispatch_sample(sol, data, out_dir / "dispatch" / "dispatch_forced_bess_summer_week.csv", hours_range=(summer_week_start, summer_week_end))
 
     rec, _ = _run_and_log(
         "forced_bess_5000_full_milp",
@@ -294,7 +302,7 @@ def run_core_experiments(data: MicrogridData, out_dir: Path) -> pd.DataFrame:
         config.ModelConfig(use_binary_bess_dispatch=False, enable_demand_flexibility=True),
     )
     records.append(rec)
-    _save_dispatch_sample(sol, data, out_dir / "dispatch_flex_summer_week.csv", hours_range=(summer_week_start, summer_week_end))
+    _save_dispatch_sample(sol, data, out_dir / "dispatch" / "dispatch_flex_summer_week.csv", hours_range=(summer_week_start, summer_week_end))
 
     # 5. Annual Demand Growth (1.5%/yr across milestone years 1, 10, 20, 30)
     rec, _ = _run_and_log(
@@ -572,7 +580,7 @@ def run_stress_cases(data: MicrogridData, out_dir: Path) -> pd.DataFrame:
             _save_dispatch_sample(
                 sol,
                 data,
-                out_dir / f"dispatch_{exp_id}_window.csv",
+                out_dir / "dispatch" / f"dispatch_{exp_id}_window.csv",
                 hours_range=(outage_window_start, outage_window_end),
             )
 

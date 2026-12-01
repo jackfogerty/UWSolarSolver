@@ -23,11 +23,14 @@ from typing import Dict, List, Optional, Tuple
 # ---------------------------------------------------------------------------
 # Project Paths
 # ---------------------------------------------------------------------------
-BASE_DIR: Path = Path(__file__).resolve().parent
-DEMAND_FILE: Path = BASE_DIR / "DemandProfile_UW .xlsx"  # Note trailing space in filename
-SOLAR_FILE: Path = BASE_DIR / "Solar PV data.xlsx"
-SOLAR_CHARTS_FILE: Path = BASE_DIR / "Solar data + charts.xlsx"
+BASE_DIR: Path = Path(__file__).resolve().parent.parent
+DATA_DIR: Path = BASE_DIR / "data"
+DEMAND_FILE: Path = DATA_DIR / "DemandProfile_UW .xlsx"  # Note trailing space in filename
+SOLAR_FILE: Path = DATA_DIR / "Solar PV data.xlsx"
+SOLAR_CHARTS_FILE: Path = DATA_DIR / "Solar data + charts.xlsx"
 RESULTS_DIR: Path = BASE_DIR / "results"
+RESULTS_INPUTS_DIR: Path = RESULTS_DIR / "inputs"
+RESULTS_DISPATCH_DIR: Path = RESULTS_DIR / "dispatch"
 FIGURES_DIR: Path = BASE_DIR / "figures"
 
 DEMAND_SHEET: str = "DemandProfile_UW - Total"

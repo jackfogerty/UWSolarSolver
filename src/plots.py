@@ -9,7 +9,11 @@ Never couples plotting to optimization solving.
 from __future__ import annotations
 
 from pathlib import Path
+import sys
 from typing import Dict
+
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import matplotlib.pyplot as plt
 import matplotlib.ticker as mticker
@@ -44,9 +48,9 @@ def _ensure_figures_dir() -> Path:
 
 def plot_input_profiles(results_dir: Path, fig_dir: Path) -> Path:
     """Figure 1: Input demand, PV capacity factors, and IESO HOEP prices (`Solar data + charts.xlsx`)."""
-    hourly = pd.read_csv(results_dir / "input_hourly_profile.csv")
-    monthly = pd.read_csv(results_dir / "input_monthly_profile.csv")
-    hoep_hist_path = results_dir / "input_hoep_historical.csv"
+    hourly = pd.read_csv(results_dir / "inputs" / "input_hourly_profile.csv")
+    monthly = pd.read_csv(results_dir / "inputs" / "input_monthly_profile.csv")
+    hoep_hist_path = results_dir / "inputs" / "input_hoep_historical.csv"
 
     fig, axes = plt.subplots(2, 2, figsize=(13.5, 9.0))
     fig.suptitle("UW Campus Microgrid Input Profiles & Ontario Electricity Tariffs", y=0.98)
@@ -213,9 +217,9 @@ def plot_core_comparison(results_dir: Path, fig_dir: Path) -> Path:
 
 def plot_dispatch_and_soc(results_dir: Path, fig_dir: Path) -> Path:
     """Figure 3: Peak summer week dispatch for Base Optimal, Forced BESS (SOC), and Demand Flex."""
-    df_base = pd.read_csv(results_dir / "dispatch_base_summer_week.csv")
-    df_bess = pd.read_csv(results_dir / "dispatch_forced_bess_summer_week.csv")
-    df_flex = pd.read_csv(results_dir / "dispatch_flex_summer_week.csv")
+    df_base = pd.read_csv(results_dir / "dispatch" / "dispatch_base_summer_week.csv")
+    df_bess = pd.read_csv(results_dir / "dispatch" / "dispatch_forced_bess_summer_week.csv")
+    df_flex = pd.read_csv(results_dir / "dispatch" / "dispatch_flex_summer_week.csv")
 
     fig, axes = plt.subplots(3, 1, figsize=(13.5, 10.5), sharex=True)
     fig.suptitle("Peak Summer Week Operations (Scenario 2): Solar PV, BESS Arbitrage & Demand Flexibility", y=0.98)
@@ -338,8 +342,8 @@ def plot_sensitivity_2d(results_dir: Path, fig_dir: Path) -> Path:
 def plot_resilience_and_stress(results_dir: Path, fig_dir: Path) -> Path:
     """Figure 5: Stress cases (70% grid + demand growth) and 4-hr summer peak outage window."""
     df_stress = pd.read_csv(results_dir / "stress_cases.csv")
-    df_out_base = pd.read_csv(results_dir / "dispatch_stress_outage4h_baseline_window.csv")
-    df_out_res = pd.read_csv(results_dir / "dispatch_stress_outage4h_resilient_bess_window.csv")
+    df_out_base = pd.read_csv(results_dir / "dispatch" / "dispatch_stress_outage4h_baseline_window.csv")
+    df_out_res = pd.read_csv(results_dir / "dispatch" / "dispatch_stress_outage4h_resilient_bess_window.csv")
 
     fig, axes = plt.subplots(1, 2, figsize=(14.5, 5.5))
     fig.suptitle("Resilience & Stress Analysis: Constrained Grid, Demand Growth & 4-Hr Outage", y=0.98)
