@@ -1,0 +1,28 @@
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Solver licenses & logs (keep private)
+gurobi.lic
+*.lic
+gurobi.log
+*.log
+
+# Excel temporary lock files
+~$*.xlsx
+~$*.xls
+
+# OS / IDE metadata
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
