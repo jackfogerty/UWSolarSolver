@@ -820,6 +820,85 @@ def run_rep_year_benchmark(data: MicrogridData, df_core: pd.DataFrame, out_dir: 
     return df_bench
 
 
+def run_discount_rate_comparison(data: MicrogridData, df_core: pd.DataFrame, out_dir: Path) -> pd.DataFrame:
+    """
+    Compare discount rates r in {4%, 7%, 10%} against each rate's OWN
+    zero-asset UW baseline so true NPV savings and PV adoption are apples-to-apples.
+    """
+    base_params = config.MicrogridParams()
+    rows: List[Dict[str, Any]] = []
+
+    print("\n=== Running Discount Rate Comparison (r = 4%, 7%, 10% vs. Matched Baseline) ===")
+    specs = [
+        (0.04, "baseline_ms2_r4pct", "optimal_ms2_r4pct"),
+        (0.07, "baseline_ms2", "optimal_ms2_relaxed"),
+        (0.10, "baseline_ms2_r10pct", "optimal_ms2_r10pct"),
+    ]
+    for r_val, base_id, opt_id in specs:
+        a_factor = config.discount_factor(base_params.years, r_val)
+        p_r = replace(base_params, discount_rate=r_val)
+
+        sub_base = df_core[df_core["experiment_id"] == base_id]
+        if len(sub_base):
+            base_rec = dict(sub_base.iloc[0])
+        else:
+            base_rec, _ = _run_and_log(
+                base_id,
+                "ms2_discount_rate",
+                f"Existing UW Baseline at r={r_val*100:.0f}% Real Discount Rate",
+                data,
+                p_r,
+                config.ModelConfig(force_zero_assets=True, use_binary_bess_dispatch=False),
+            )
+
+        sub_opt = df_core[df_core["experiment_id"] == opt_id]
+        if len(sub_opt):
+            opt_rec = dict(sub_opt.iloc[0])
+        else:
+            opt_rec, _ = _run_and_log(
+                opt_id,
+                "ms2_discount_rate",
+                f"MS2 Optimal Model at r={r_val*100:.0f}% Real Discount Rate",
+                data,
+                p_r,
+                config.ModelConfig(use_binary_bess_dispatch=False),
+            )
+
+        base_cost = float(base_rec["total_discounted_cost_cad"])
+        base_co2 = float(base_rec["expected_annual_co2_tonnes"])
+        opt_cost = float(opt_rec["total_discounted_cost_cad"])
+        opt_co2 = float(opt_rec["expected_annual_co2_tonnes"])
+
+        rows.append(
+            {
+                "discount_rate_pct": round(r_val * 100.0, 1),
+                "annuity_factor_A": round(a_factor, 4),
+                "baseline_cost_cad": round(base_cost, 2),
+                "optimal_cost_cad": round(opt_cost, 2),
+                "savings_vs_matched_baseline_cad": round(base_cost - opt_cost, 2),
+                "savings_vs_matched_baseline_pct": round(100.0 * (base_cost - opt_cost) / base_cost, 3),
+                "k_pv_kw": float(opt_rec["k_pv_kw"]),
+                "k_e_kwh": float(opt_rec["k_e_kwh"]),
+                "k_p_kw": float(opt_rec["k_p_kw"]),
+                "capex_total_cad": float(opt_rec["capex_total_cad"]),
+                "opex_om_discounted_cad": float(opt_rec["opex_om_discounted_cad"]),
+                "opex_grid_discounted_cad": float(opt_rec["opex_grid_discounted_cad"]),
+                "pv_used_mwh_yr": float(opt_rec["expected_annual_pv_used_mwh"]),
+                "pv_self_supply_pct": float(opt_rec["pv_self_supply_pct"]),
+                "baseline_co2_t_yr": round(base_co2, 2),
+                "optimal_co2_t_yr": round(opt_co2, 2),
+                "co2_reduction_pct": round(100.0 * (base_co2 - opt_co2) / base_co2, 3),
+                "peak_grid_kw": float(opt_rec["g_peak_kw"]),
+                "solve_time_sec": float(opt_rec["solve_time_sec"]),
+                "validation_passed": bool(opt_rec["validation_passed"]) and bool(base_rec["validation_passed"]),
+            }
+        )
+
+    df_disc = pd.DataFrame(rows)
+    df_disc.to_csv(out_dir / "discount_rate_comparison.csv", index=False)
+    return df_disc
+
+
 def _fmt_gap(val: Any) -> str:
     if val is None or pd.isna(val):
         return "N/A"
@@ -837,6 +916,8 @@ def generate_readable_report(out_dir: Path) -> tuple[Path, Path]:
     df_stress = pd.read_csv(out_dir / "stress_cases.csv")
     bench_path = out_dir / "rep_year_benchmark.csv"
     df_bench = pd.read_csv(bench_path) if bench_path.exists() else None
+    disc_path = out_dir / "discount_rate_comparison.csv"
+    df_disc = pd.read_csv(disc_path) if disc_path.exists() else None
     manifest = json.loads((out_dir / "experiment_manifest.json").read_text(encoding="utf-8"))
 
     def _to_md_table(df_in: pd.DataFrame) -> str:
@@ -920,6 +1001,32 @@ def generate_readable_report(out_dir: Path) -> tuple[Path, Path]:
         }
     )
 
+    disc_view = None
+    if df_disc is not None and len(df_disc):
+        disc_view = pd.DataFrame(
+            {
+                "Discount Rate r": df_disc["discount_rate_pct"].map(lambda v: f"{v:.1f}%"),
+                "Annuity Factor A": df_disc["annuity_factor_A"].map(lambda v: f"{v:.4f}"),
+                "PV (kW)": df_disc["k_pv_kw"].map(lambda v: f"{v:,.0f}"),
+                "BESS (kWh/kW)": df_disc.apply(
+                    lambda r: f"{r['k_e_kwh']:,.0f}/{r['k_p_kw']:,.0f}", axis=1
+                ),
+                "PV+BESS CAPEX ($M)": (df_disc["capex_total_cad"] / 1e6).map(lambda v: f"${v:,.2f}M"),
+                "Disc. O&M ($M)": (df_disc["opex_om_discounted_cad"] / 1e6).map(lambda v: f"${v:,.2f}M"),
+                "Disc. Grid OPEX ($M)": (df_disc["opex_grid_discounted_cad"] / 1e6).map(lambda v: f"${v:,.2f}M"),
+                "Matched Baseline ($M)": (df_disc["baseline_cost_cad"] / 1e6).map(lambda v: f"${v:,.2f}M"),
+                "Optimal Cost ($M)": (df_disc["optimal_cost_cad"] / 1e6).map(lambda v: f"${v:,.2f}M"),
+                "NPV Savings ($M)": (df_disc["savings_vs_matched_baseline_cad"] / 1e6).map(
+                    lambda v: f"${v:+,.2f}M"
+                ),
+                "Savings (%)": df_disc["savings_vs_matched_baseline_pct"].map(lambda v: f"{v:+.2f}%"),
+                "Annual CO2 (t/yr)": df_disc["optimal_co2_t_yr"].map(lambda v: f"{v:,.0f}"),
+                "CO2 Cut": df_disc["co2_reduction_pct"].map(lambda v: f"-{v:.2f}%" if v > 0 else "0.00%"),
+                "Peak Grid (MW)": (df_disc["peak_grid_kw"] / 1e3).map(lambda v: f"{v:.2f}"),
+                "Valid": df_disc["validation_passed"].map(lambda v: "PASS" if v else "FAIL"),
+            }
+        )
+
     bench_view = None
     if df_bench is not None and len(df_bench):
         bench_view = pd.DataFrame(
@@ -950,6 +1057,10 @@ def generate_readable_report(out_dir: Path) -> tuple[Path, Path]:
         "## 1. Core MS 2 Scenarios, Discount-Rate Tests, Group-of-5, Objectives & Tariffs",
         "",
         _to_md_table(core_view),
+        "",
+        "### 1B. Discount Rate Sensitivity (r = 4%, 7%, 10% vs. Matched Zero-Asset Baseline)",
+        "",
+        _to_md_table(disc_view) if disc_view is not None else "_Discount rate comparison not yet generated._",
         "",
         "---",
         "",
@@ -995,6 +1106,10 @@ def generate_readable_report(out_dir: Path) -> tuple[Path, Path]:
         "-" * 100,
         core_view.to_string(index=False),
         "",
+        "1B. DISCOUNT RATE SENSITIVITY (r = 4%, 7%, 10% vs. MATCHED BASELINE)",
+        "-" * 100,
+        disc_view.to_string(index=False) if disc_view is not None else "Not generated.",
+        "",
         "2. TRACTABILITY COMPARISON (FULL BINARY MILP vs. LP-RELAXED DISPATCH)",
         "-" * 100,
         tract_view.to_string(index=False),
@@ -1032,12 +1147,25 @@ def main() -> None:
         action="store_true",
         help="Regenerate RESULTS_SUMMARY.md and experiment_summary.txt from existing results/*.csv without re-solving.",
     )
+    parser.add_argument(
+        "--discount-only",
+        action="store_true",
+        help="Run the 4%, 7%, 10% discount-rate vs matched-baseline comparison using existing core_experiments.csv.",
+    )
     args = parser.parse_args()
 
     out_dir = _ensure_results_dir()
     if args.report_only:
         md_path, txt_path = generate_readable_report(out_dir)
         print(f"Generated readable reports:\n  - {md_path}\n  - {txt_path}")
+        return
+
+    if args.discount_only:
+        data = load_microgrid_data()
+        df_core = pd.read_csv(out_dir / "core_experiments.csv")
+        run_discount_rate_comparison(data, df_core, out_dir)
+        md_path, txt_path = generate_readable_report(out_dir)
+        print(f"Updated discount comparison & readable reports:\n  - {md_path}\n  - {txt_path}")
         return
 
     print("Loading and aligning UW demand, PV scenarios, and IESO HOEP prices...")
@@ -1047,6 +1175,7 @@ def main() -> None:
     print("\n=== Running Core Experiments (MS 2 Formulation + Sub-Studies) ===")
     df_core = run_core_experiments(data, out_dir)
     opt_row = df_core[df_core["experiment_id"] == "optimal_ms2_relaxed"].iloc[0]
+    run_discount_rate_comparison(data, df_core, out_dir)
     df_sens = run_sensitivity_2d(data, out_dir)
     df_stress = run_stress_cases(
         data,

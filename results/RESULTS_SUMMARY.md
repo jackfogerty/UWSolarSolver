@@ -30,6 +30,14 @@
 | tariff_lmp | Year-1 Hourly Energy Costs LMP (mean $0.0602/kWh) | highs | Optimal | 11.52 | 0 | 0 | 0 | 16.53 | $72.44M | $+107.59M | 5,719 | 0.0 | PASS |
 | optimal_ms2_r4pct_audit_roof | MS2 r=4% with 10,640 m^2 Roof Audit Cap (2,466 kW, JA Solar 720W) | highs | Optimal | 237.28 | 2,466 | 0 | 0 | 30.27 | $260.49M | $-80.46M | 7,732 | 0.0 | PASS |
 
+### 1B. Discount Rate Sensitivity (r = 4%, 7%, 10% vs. Matched Zero-Asset Baseline)
+
+| Discount Rate r | Annuity Factor A | PV (kW) | BESS (kWh/kW) | PV+BESS CAPEX ($M) | Disc. O&M ($M) | Disc. Grid OPEX ($M) | Matched Baseline ($M) | Optimal Cost ($M) | NPV Savings ($M) | Savings (%) | Annual CO2 (t/yr) | CO2 Cut | Peak Grid (MW) | Valid |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 4.0% | 17.2920 | 6,977 | 0/0 | $18.06M | $3.26M | $236.22M | $262.11M | $257.53M | $+4.58M | +1.75% | 7,341 | -7.61% | 29.98 | PASS |
+| 7.0% | 12.4090 | 0 | 0/0 | $0.00M | $0.00M | $180.03M | $180.03M | $180.03M | $+0.00M | +0.00% | 7,946 | 0.00% | 31.08 | PASS |
+| 10.0% | 9.4269 | 0 | 0/0 | $0.00M | $0.00M | $131.74M | $131.74M | $131.74M | $+0.00M | +0.00% | 7,946 | 0.00% | 31.08 | PASS |
+
 ---
 
 ## 2. Solver Tractability: Full Binary MILP vs. LP-Relaxed BESS Dispatch
