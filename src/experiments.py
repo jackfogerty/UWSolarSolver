@@ -1,19 +1,18 @@
 """
 Experiment runner for the UW Campus Microgrid MILP (MSE 332).
 
-Executes all required studies and saves raw outputs strictly to `results/`:
-1. Input profile summaries (hourly, monthly, historical IESO HOEP)
-2. Baseline comparison (existing UW system)
-3. Base MILP vs. LP-relaxed tractability comparison (unconstrained & forced BESS)
-4. Alternative objectives (min_cost, min_grid_energy, min_peak_grid, min_carbon)
-5. Group-of-5 additions: Demand Flexibility & Grid Resilience / Outage analysis
-6. Annual Demand Growth & Carbon Pricing ($80 and $170 / tCO2e)
-7. Tariff comparison: Ontario OEB TOU vs. IESO Monthly HOEP (`Solar data + charts.xlsx`)
-8. 2-Parameter Sensitivity Sweep (BESS Capital Cost x Electricity Price)
-9. Future High-Demand + Constrained-Grid Stress Cases
-10. Representative hourly dispatch slices for visualization in `plots.py`
+Aligned with the latest model formulation in `MSE 332 MS 2  (1).pdf`:
+- 30-year horizon (2030-2059), r = 7% real discount rate
+- 4 representative operating years k in {1, 10, 20, 30} with blocks 1-5, 6-15, 16-25, 26-30
+- Demand & grid growth gamma = 2.2%/yr -> D_{t,k} = D_t*(1+gamma)^(k-1), G_max*(1+gamma)^(k-1)
+- 4-hr LFP BESS (K^E = 4*K^P), replaced at start of 2050 (year 21) -> age a_k in {0, 9, 19, 9}
+- BESS fade delta = 2.0%/yr -> e <= (1-delta)^{a_k}*K^E; PV degradation omega = 0.7%/yr
+- Solar grid export x_{t,s,k} <= min(p_{t,s,k}, X^max) with X^max = 10,000 kW
+- MS 2 costs: c_PV=$2,588/kW, c_P=$3,051/kW (4-hr), c_R=$2,440.80/kW (2050),
+  m_PV=$27/kW/yr, m_P=$76/kW/yr, OEB TOU+WMS=$0.091/$0.146/$0.189/kWh,
+  CO2e=0.059 kg/kWh, demand flexibility=+/-5%.
 
-Never couples plotting to solving: `plots.py` reads exclusively from `results/`.
+Saves all raw outputs strictly to `results/` (never couples plotting to solving).
 """
 
 from __future__ import annotations
@@ -33,7 +32,7 @@ import pandas as pd
 
 import config
 from data_loader import MicrogridData, load_microgrid_data
-from model import MicrogridSolution, solve_microgrid
+from model import MicrogridSolution, _slice_data, solve_microgrid
 
 
 def _ensure_results_dir() -> Path:
@@ -47,6 +46,7 @@ def _export_input_summaries(data: MicrogridData, out_dir: Path) -> None:
     """Export hourly, monthly, and historical HOEP summary tables to `results/inputs/`."""
     inputs_dir = out_dir / "inputs"
     inputs_dir.mkdir(parents=True, exist_ok=True)
+
     df = data.calendar.copy()
     df["demand_kw"] = data.demand_kw
     df["pv_s1_pct"] = data.pv_cf[:, 0] * 100.0
@@ -54,6 +54,7 @@ def _export_input_summaries(data: MicrogridData, out_dir: Path) -> None:
     df["pv_s3_pct"] = data.pv_cf[:, 2] * 100.0
     df["pv_mean_pct"] = df[["pv_s1_pct", "pv_s2_pct", "pv_s3_pct"]].mean(axis=1)
     df["tou_price"] = data.tou_price
+    df["lmp_price"] = data.lmp_price
     df["hoep_avg_price"] = data.hoep_avg_price
     df["hoep_latest_price"] = data.hoep_latest_price
 
@@ -65,7 +66,6 @@ def _export_input_summaries(data: MicrogridData, out_dir: Path) -> None:
             "p95": float(series.quantile(0.95)),
         }
 
-    # Hourly (1..24) profile percentiles
     hourly_rows = []
     for hr, grp in df.groupby("hour"):
         d_s = _pcts(grp["demand_kw"])
@@ -85,11 +85,11 @@ def _export_input_summaries(data: MicrogridData, out_dir: Path) -> None:
                 "pv_s2_avg_pct": float(grp["pv_s2_pct"].mean()),
                 "pv_s3_avg_pct": float(grp["pv_s3_pct"].mean()),
                 "tou_avg_cad_kwh": float(grp["tou_price"].mean()),
+                "lmp_avg_cad_kwh": float(grp["lmp_price"].mean()),
             }
         )
     pd.DataFrame(hourly_rows).to_csv(inputs_dir / "input_hourly_profile.csv", index=False)
 
-    # Monthly (1..12) profile percentiles
     monthly_rows = []
     for mo, grp in df.groupby("month"):
         d_s = _pcts(grp["demand_kw"])
@@ -110,6 +110,8 @@ def _export_input_summaries(data: MicrogridData, out_dir: Path) -> None:
         )
     pd.DataFrame(monthly_rows).to_csv(inputs_dir / "input_monthly_profile.csv", index=False)
 
+    if data.hourly_lmp_df is not None:
+        data.hourly_lmp_df.to_csv(inputs_dir / "input_hourly_lmp.csv", index=False)
     if data.monthly_hoep_df is not None:
         data.monthly_hoep_df.to_csv(inputs_dir / "input_hoep_historical.csv", index=False)
 
@@ -126,6 +128,10 @@ def _solution_to_record(
     max_bal = sol.validation_details.get("max_power_balance_residual_kw", float("nan"))
     max_soc = sol.validation_details.get("max_soc_continuity_residual_kwh", float("nan"))
 
+    def _clean_zero(v: float, ndigits: int = 3) -> float:
+        r = round(float(v), ndigits)
+        return 0.0 if abs(r) == 0.0 else r
+
     rec: Dict[str, Any] = {
         "experiment_id": exp_id,
         "group": group,
@@ -141,25 +147,35 @@ def _solution_to_record(
         "max_soc_res_kwh": max_soc,
         "objective_name": sol.objective_name,
         "objective_value": sol.objective_value,
-        "k_pv_kw": round(sol.k_pv_kw, 3),
-        "k_e_kwh": round(sol.k_e_kwh, 3),
-        "k_p_kw": round(sol.k_p_kw, 3),
+        "k_pv_kw": _clean_zero(sol.k_pv_kw, 3),
+        "k_e_kwh": _clean_zero(sol.k_e_kwh, 3),
+        "k_p_kw": _clean_zero(sol.k_p_kw, 3),
         "b_bess": sol.b_bess,
-        "g_peak_kw": round(sol.g_peak_kw, 3),
+        "g_peak_kw": _clean_zero(sol.g_peak_kw, 3),
         "capex_total_cad": round(sol.capex_total_cad, 2),
         "capex_pv_cad": round(sol.capex_pv_cad, 2),
         "capex_bess_cad": round(sol.capex_bess_cad, 2),
+        "capex_bess_replacement_cad": round(sol.capex_bess_replacement_cad, 2),
         "opex_grid_discounted_cad": round(sol.opex_grid_discounted_cad, 2),
         "opex_deg_discounted_cad": round(sol.opex_deg_discounted_cad, 2),
+        "opex_om_discounted_cad": round(sol.opex_om_discounted_cad, 2),
         "carbon_cost_discounted_cad": round(sol.carbon_cost_discounted_cad, 2),
         "load_shed_cost_discounted_cad": round(sol.load_shed_cost_discounted_cad, 2),
         "total_discounted_cost_cad": round(sol.total_discounted_cost_cad, 2),
         "expected_annual_demand_mwh": round(sol.expected_annual_demand_mwh, 2),
         "expected_annual_grid_mwh": round(sol.expected_annual_grid_mwh, 2),
         "expected_annual_pv_used_mwh": round(sol.expected_annual_pv_used_mwh, 2),
+        "expected_annual_pv_exported_mwh": round(sol.expected_annual_pv_exported_mwh, 2),
         "expected_annual_pv_curtailed_mwh": round(sol.expected_annual_pv_curtailed_mwh, 2),
         "expected_annual_bess_discharge_mwh": round(sol.expected_annual_bess_discharge_mwh, 2),
         "expected_annual_unserved_mwh": round(sol.expected_annual_unserved_mwh, 2),
+        "unserved_energy_kwh": round(sol.expected_annual_unserved_mwh * 1000.0, 2),
+        "pct_demand_served": round(
+            100.0 * (1.0 - sol.expected_annual_unserved_mwh / sol.expected_annual_demand_mwh),
+            4,
+        )
+        if sol.expected_annual_demand_mwh > 0
+        else float("nan"),
         "expected_annual_co2_tonnes": round(sol.expected_annual_co2_tonnes, 2),
         "lifetime_co2_tonnes": round(sol.lifetime_co2_tonnes, 2),
         "pv_self_supply_pct": round(sol.pv_self_supply_pct, 3),
@@ -177,10 +193,17 @@ def _run_and_log(
     params: Optional[config.MicrogridParams] = None,
     cfg: Optional[config.ModelConfig] = None,
     strict_validation: bool = True,
+    keep_dispatch_df: bool = False,
     extra: Optional[Dict[str, Any]] = None,
 ) -> tuple[Dict[str, Any], MicrogridSolution]:
-    """Run one optimization case, print formatted progress, and return record + solution."""
-    sol = solve_microgrid(data, params=params, cfg=cfg, strict_validation=strict_validation)
+    """Run one optimization case, print aligned progress, and return record + solution."""
+    sol = solve_microgrid(
+        data,
+        params=params,
+        cfg=cfg,
+        strict_validation=strict_validation,
+        keep_dispatch_df=keep_dispatch_df,
+    )
     rec = _solution_to_record(exp_id, group, description, sol, extra=extra)
     gap_str = f"{sol.mip_gap*100:5.2f}%" if sol.mip_gap is not None else "  N/A "
     print(
@@ -201,7 +224,7 @@ def _save_dispatch_sample(
     milestone_year: Optional[int] = None,
     hours_range: Optional[tuple[int, int]] = None,
 ) -> None:
-    """Save a clean slice (or Scenario 2 full year/sample) of dispatch_df for plotting."""
+    """Save a clean slice (Scenario 2) of dispatch_df for plotting."""
     if sol.dispatch_df is None:
         return
     df = sol.dispatch_df
@@ -215,75 +238,197 @@ def _save_dispatch_sample(
 
 
 def run_core_experiments(data: MicrogridData, out_dir: Path) -> pd.DataFrame:
-    """Run baseline, tractability, alt objectives, Group-of-5, carbon, and tariff experiments."""
+    """
+    Run MS 2 4-representative-year experiments + discount-rate sensitivity,
+    tractability comparisons, Group-of-5 additions, alternative objectives,
+    and Ontario tariff comparisons.
+    """
     base_params = config.MicrogridParams()
     records: List[Dict[str, Any]] = []
     solutions: Dict[str, MicrogridSolution] = {}
 
-    # Identify peak summer day and representative winter week for dispatch exports
     peak_t = int(np.argmax(data.demand_kw))
     peak_day_idx = int(data.calendar.loc[peak_t, "day_idx"])
     summer_week_start = max(0, (peak_day_idx - 3) * 24)
     summer_week_end = min(len(data.demand_kw), summer_week_start + 168)
 
-    # 1. Existing UW Baseline
+    # ------------------------------------------------------------------
+    # Part A: Full MS 2 Model (4 representative years k in {1, 10, 20, 30})
+    # ------------------------------------------------------------------
     rec, sol = _run_and_log(
-        "baseline_existing_uw",
-        "baseline",
-        "Existing UW System (K_PV=0, K_E=0, K_P=0)",
+        "baseline_ms2",
+        "ms2_baseline",
+        "Existing UW Baseline (4-rep-year MS2: r=7%, gamma=2.2%, no PV/BESS)",
         data,
         base_params,
         config.ModelConfig(force_zero_assets=True, use_binary_bess_dispatch=False),
     )
     records.append(rec)
-    solutions["baseline_existing_uw"] = sol
+    solutions["baseline_ms2"] = sol
 
-    # 2. Base Optimal (Relaxed vs. Full Binary MILP Tractability)
     rec, sol = _run_and_log(
-        "optimal_base_relaxed",
-        "base_tractability",
-        "Base Cost Min (LP-relaxed u_{t,s}, binary b)",
+        "optimal_ms2_relaxed",
+        "ms2_base",
+        "MS2 Base Model (4-rep-year, r=7%, fade=2%, export, relaxed u)",
         data,
         base_params,
         config.ModelConfig(use_binary_bess_dispatch=False),
     )
     records.append(rec)
-    solutions["optimal_base_relaxed"] = sol
-    _save_dispatch_sample(sol, data, out_dir / "dispatch" / "dispatch_base_summer_week.csv", hours_range=(summer_week_start, summer_week_end))
+    solutions["optimal_ms2_relaxed"] = sol
 
-    rec, sol = _run_and_log(
-        "optimal_base_full_milp",
-        "base_tractability",
-        "Base Cost Min (Full binary u_{t,s}, 90s limit)",
+    # MS 2 Discount Rate Sensitivity Tests (4% and 10% per MS 2 Page 4)
+    p_r4 = replace(base_params, discount_rate=0.04)
+    rec, sol_r4 = _run_and_log(
+        "optimal_ms2_r4pct",
+        "ms2_discount_rate",
+        "MS2 Model at r=4% Real Discount Rate (MS2 low sensitivity)",
         data,
-        base_params,
-        config.ModelConfig(use_binary_bess_dispatch=True, solver_time_limit_sec=90),
+        p_r4,
+        config.ModelConfig(use_binary_bess_dispatch=False),
+        keep_dispatch_df=True,
+    )
+    records.append(rec)
+    # Save summer peak week dispatch from r=4% (or base if base installed PV)
+    dispatch_pv_sol = sol_r4 if solutions["optimal_ms2_relaxed"].k_pv_kw < 1.0 else solutions["optimal_ms2_relaxed"]
+    _save_dispatch_sample(
+        dispatch_pv_sol,
+        data,
+        out_dir / "dispatch" / "dispatch_base_summer_week.csv",
+        milestone_year=1,
+        hours_range=(summer_week_start, summer_week_end),
+    )
+    sol_r4.dispatch_df = None
+
+    p_r10 = replace(base_params, discount_rate=0.10)
+    rec, _ = _run_and_log(
+        "optimal_ms2_r10pct",
+        "ms2_discount_rate",
+        "MS2 Model at r=10% Real Discount Rate (MS2 high sensitivity)",
+        data,
+        p_r10,
+        config.ModelConfig(use_binary_bess_dispatch=False),
     )
     records.append(rec)
 
-    # 3. Non-Zero BESS Test (Forced b=1, K_E >= 5,000 kWh) - Relaxed vs Full MILP
-    rec, sol = _run_and_log(
+    # Group-of-5 Addition #1: Demand Flexibility (+/-5% hourly, daily conserved)
+    rec, sol_flex = _run_and_log(
+        "optimal_ms2_demand_flex",
+        "demand_flex",
+        "MS2 Model + Demand Flexibility (+/-5% hourly, daily conserved)",
+        data,
+        base_params,
+        config.ModelConfig(use_binary_bess_dispatch=False, enable_demand_flexibility=True),
+        keep_dispatch_df=True,
+    )
+    records.append(rec)
+    _save_dispatch_sample(
+        sol_flex,
+        data,
+        out_dir / "dispatch" / "dispatch_flex_summer_week.csv",
+        milestone_year=1,
+        hours_range=(summer_week_start, summer_week_end),
+    )
+    sol_flex.dispatch_df = None
+
+    # Carbon Pricing ($170/tCO2e) on MS 2 Model
+    p_c170 = replace(base_params, carbon_price_per_tonne=170.0)
+    rec, _ = _run_and_log(
+        "optimal_ms2_carbon_170",
+        "carbon_pricing",
+        "MS2 Model + Carbon Price $170/tCO2e",
+        data,
+        p_c170,
+        config.ModelConfig(use_binary_bess_dispatch=False, enable_carbon_pricing=True),
+    )
+    records.append(rec)
+
+    # Alternative Objectives on MS 2 Model
+    for obj_name, label in [
+        ("min_grid_energy", "Alt Obj (MS2): Minimize Total Grid Energy Draw"),
+        ("min_peak_grid", "Alt Obj (MS2): Minimize Peak Grid Draw (G_peak)"),
+        ("min_carbon", "Alt Obj (MS2): Minimize Carbon Emissions"),
+    ]:
+        rec, _ = _run_and_log(
+            f"obj_ms2_{obj_name}",
+            "alt_objectives",
+            label,
+            data,
+            base_params,
+            config.ModelConfig(
+                objective=obj_name,
+                use_binary_bess_dispatch=False,
+                solver_time_limit_sec=600,
+            ),
+            strict_validation=False,
+        )
+        records.append(rec)
+
+    # ------------------------------------------------------------------
+    # Part B: Year-1 Static Sub-Studies (Tractability 26,280-bin, BESS, Tariffs)
+    # ------------------------------------------------------------------
+    rec, _ = _run_and_log(
+        "baseline_year1_static",
+        "year1_baseline",
+        "Year-1 Static UW Baseline (r=7%, no growth, no PV/BESS)",
+        data,
+        base_params,
+        config.ModelConfig(force_zero_assets=True, enable_demand_growth=False, use_binary_bess_dispatch=False),
+    )
+    records.append(rec)
+
+    rec, _ = _run_and_log(
+        "optimal_year1_relaxed",
+        "year1_tractability",
+        "Year-1 Base Cost Min (LP-relaxed u_{t,s}, binary b)",
+        data,
+        base_params,
+        config.ModelConfig(enable_demand_growth=False, use_binary_bess_dispatch=False),
+    )
+    records.append(rec)
+
+    rec, _ = _run_and_log(
+        "optimal_year1_full_milp",
+        "year1_tractability",
+        "Year-1 Base Cost Min (Full 26,280-binary u_{t,s}, 90s limit)",
+        data,
+        base_params,
+        config.ModelConfig(enable_demand_growth=False, use_binary_bess_dispatch=True, solver_time_limit_sec=90),
+    )
+    records.append(rec)
+
+    rec, sol_bess = _run_and_log(
         "forced_bess_5000_relaxed",
         "bess_test",
-        "Forced BESS (b=1, K_E >= 5,000 kWh, relaxed u)",
+        "Year-1 Forced BESS (b=1, K_E>=5,000 kWh, relaxed u)",
         data,
         base_params,
         config.ModelConfig(
+            enable_demand_growth=False,
             use_binary_bess_dispatch=False,
             force_bess_installed=True,
             min_bess_energy_kwh=5000.0,
         ),
+        keep_dispatch_df=True,
     )
     records.append(rec)
-    _save_dispatch_sample(sol, data, out_dir / "dispatch" / "dispatch_forced_bess_summer_week.csv", hours_range=(summer_week_start, summer_week_end))
+    _save_dispatch_sample(
+        sol_bess,
+        data,
+        out_dir / "dispatch" / "dispatch_forced_bess_summer_week.csv",
+        milestone_year=1,
+        hours_range=(summer_week_start, summer_week_end),
+    )
+    sol_bess.dispatch_df = None
 
     rec, _ = _run_and_log(
         "forced_bess_5000_full_milp",
         "bess_test",
-        "Forced BESS (b=1, K_E >= 5,000 kWh, full binary u, 90s limit)",
+        "Year-1 Forced BESS (b=1, K_E>=5,000 kWh, full binary u, 90s limit)",
         data,
         base_params,
         config.ModelConfig(
+            enable_demand_growth=False,
             use_binary_bess_dispatch=True,
             force_bess_installed=True,
             min_bess_energy_kwh=5000.0,
@@ -292,115 +437,30 @@ def run_core_experiments(data: MicrogridData, out_dir: Path) -> pd.DataFrame:
     )
     records.append(rec)
 
-    # 4. Group-of-5 Addition #1: Demand Flexibility (+/- 10% hourly, daily conservation)
-    rec, sol = _run_and_log(
-        "optimal_demand_flex",
-        "demand_flex",
-        "Base Cost Min + Demand Flexibility (+/-10% daily conserved)",
-        data,
-        base_params,
-        config.ModelConfig(use_binary_bess_dispatch=False, enable_demand_flexibility=True),
-    )
-    records.append(rec)
-    _save_dispatch_sample(sol, data, out_dir / "dispatch" / "dispatch_flex_summer_week.csv", hours_range=(summer_week_start, summer_week_end))
-
-    # 5. Annual Demand Growth (1.5%/yr across milestone years 1, 10, 20, 30)
+    # Tariff & Roof-Audit Comparisons from updated `data/Solar data + charts.xlsx`
     rec, _ = _run_and_log(
-        "baseline_demand_growth",
-        "demand_growth",
-        "Existing UW Baseline + 1.5%/yr Demand Growth (shedding allowed)",
+        "tariff_lmp",
+        "tariff_comparison",
+        f"Year-1 Hourly Energy Costs LMP (mean ${float(data.lmp_price.mean()):.4f}/kWh)",
         data,
         base_params,
-        config.ModelConfig(
-            force_zero_assets=True,
-            use_binary_bess_dispatch=False,
-            enable_demand_growth=True,
-            allow_load_shedding=True,
-        ),
+        config.ModelConfig(enable_demand_growth=False, use_binary_bess_dispatch=False, tariff_mode="lmp"),
     )
     records.append(rec)
 
+    p_audit = replace(base_params, discount_rate=0.04, p_pv_max=data.audit_pv_max_kw)
     rec, _ = _run_and_log(
-        "optimal_demand_growth",
-        "demand_growth",
-        "Optimal Microgrid + 1.5%/yr Demand Growth (years 1,10,20,30)",
+        "optimal_ms2_r4pct_audit_roof",
+        "roof_audit_comparison",
+        f"MS2 r=4% with 10,640 m^2 Roof Audit Cap ({data.audit_pv_max_kw:,.0f} kW, JA Solar 720W)",
         data,
-        base_params,
-        config.ModelConfig(
-            use_binary_bess_dispatch=False,
-            enable_demand_growth=True,
-            allow_load_shedding=True,
-        ),
+        p_audit,
+        config.ModelConfig(use_binary_bess_dispatch=False),
     )
     records.append(rec)
 
-    rec, _ = _run_and_log(
-        "optimal_growth_and_flex",
-        "demand_growth",
-        "Optimal Microgrid + 1.5%/yr Growth + Demand Flexibility",
-        data,
-        base_params,
-        config.ModelConfig(
-            use_binary_bess_dispatch=False,
-            enable_demand_growth=True,
-            enable_demand_flexibility=True,
-            allow_load_shedding=True,
-        ),
-    )
-    records.append(rec)
-
-    # 6. Carbon Pricing Scenarios ($80/tCO2e and $170/tCO2e)
-    for c_price in (80.0, 170.0):
-        p_carb = replace(base_params, carbon_price_per_tonne=c_price)
-        rec, _ = _run_and_log(
-            f"optimal_carbon_{int(c_price)}",
-            "carbon_pricing",
-            f"Cost Min + Carbon Price ${int(c_price)}/tCO2e",
-            data,
-            p_carb,
-            config.ModelConfig(use_binary_bess_dispatch=False, enable_carbon_pricing=True),
-        )
-        records.append(rec)
-
-    # 7. Alternative Objectives
-    for obj_name, label, use_bin in [
-        ("min_grid_energy", "Alt Objective: Minimize Total Grid Energy Draw", False),
-        ("min_peak_grid", "Alt Objective: Minimize Peak Grid Draw (G_peak)", True),
-        ("min_carbon", "Alt Objective: Minimize Carbon Emissions", False),
-    ]:
-        rec, _ = _run_and_log(
-            f"obj_{obj_name}",
-            "alt_objectives",
-            label,
-            data,
-            base_params,
-            config.ModelConfig(
-                objective=obj_name,
-                use_binary_bess_dispatch=use_bin,
-                solver_time_limit_sec=120 if use_bin else 600,
-            ),
-            strict_validation=False,
-        )
-        records.append(rec)
-
-    # 8. Tariff Comparison using `Solar data + charts.xlsx` IESO Monthly HOEP
-    for t_mode, desc in [
-        ("hoep_avg", "Tariff Comparison: IESO 2020-2025 Monthly Avg HOEP ($0.0322/kWh)"),
-        ("hoep_latest", "Tariff Comparison: IESO 2024-2025 Latest Monthly HOEP ($0.0421/kWh)"),
-    ]:
-        rec, _ = _run_and_log(
-            f"tariff_{t_mode}",
-            "tariff_comparison",
-            desc,
-            data,
-            base_params,
-            config.ModelConfig(use_binary_bess_dispatch=False, tariff_mode=t_mode),
-        )
-        records.append(rec)
-
-    # Compute savings & CO2 reduction vs. Baseline Existing UW
-    base_cost = solutions["baseline_existing_uw"].total_discounted_cost_cad
-    base_co2 = solutions["baseline_existing_uw"].expected_annual_co2_tonnes
+    base_cost = solutions["baseline_ms2"].total_discounted_cost_cad
+    base_co2 = solutions["baseline_ms2"].expected_annual_co2_tonnes
     for r in records:
         r["savings_vs_baseline_cad"] = round(base_cost - r["total_discounted_cost_cad"], 2)
         r["savings_vs_baseline_pct"] = round(100.0 * (base_cost - r["total_discounted_cost_cad"]) / base_cost, 3)
@@ -413,13 +473,14 @@ def run_core_experiments(data: MicrogridData, out_dir: Path) -> pd.DataFrame:
 
 def run_sensitivity_2d(data: MicrogridData, out_dir: Path) -> pd.DataFrame:
     """
-    2-Parameter Sensitivity Sweep:
-      - BESS Capital Cost Multiplier (c_E, c_P, F_B): [0.20, 0.35, 0.50, 0.75, 1.00]
-      - TOU Electricity Price Multiplier:            [0.75, 1.00, 1.50, 2.00]
+    2-Parameter Sensitivity Sweep (Year-1 static horizon for fast 20-run grid):
+      - BESS Cost Multiplier (c_P, c_R, m_P): [0.20, 0.35, 0.50, 0.75, 1.00]
+      - TOU+WMS Electricity Price Multiplier:  [1.00, 1.25, 1.50, 2.00]
+    Captures both PV and 4-hr LFP BESS adoption thresholds across cost/price regimes.
     """
     base_params = config.MicrogridParams()
     bess_mults = [0.20, 0.35, 0.50, 0.75, 1.00]
-    price_mults = [0.75, 1.00, 1.50, 2.00]
+    price_mults = [1.00, 1.25, 1.50, 2.00]
     records: List[Dict[str, Any]] = []
 
     print("\n=== Running 2-Parameter Sensitivity Sweep (20 runs) ===")
@@ -427,22 +488,27 @@ def run_sensitivity_2d(data: MicrogridData, out_dir: Path) -> pd.DataFrame:
         for pm in price_mults:
             p_s = replace(
                 base_params,
-                c_e=base_params.c_e * bm,
                 c_p=base_params.c_p * bm,
-                f_b=base_params.f_b * bm,
+                c_r=base_params.c_r * bm,
+                bess_om_annual=base_params.bess_om_annual * bm,
             )
-            cfg = config.ModelConfig(use_binary_bess_dispatch=False, price_multiplier=pm)
+            cfg = config.ModelConfig(
+                enable_demand_growth=False,
+                use_binary_bess_dispatch=False,
+                price_multiplier=pm,
+            )
             exp_id = f"sens_bess{int(bm*100)}_price{int(pm*100)}"
             rec, _ = _run_and_log(
                 exp_id,
                 "sensitivity_2d",
-                f"BESS cost x{bm:.2f}, TOU price x{pm:.2f}",
+                f"4-hr BESS cost x{bm:.2f} (${p_s.c_p:,.0f}/kW), TOU+WMS x{pm:.2f}",
                 data,
                 p_s,
                 cfg,
                 extra={
                     "bess_cost_mult": bm,
-                    "c_e_effective": p_s.c_e,
+                    "c_p_effective": p_s.c_p,
+                    "c_e_effective": p_s.c_p / config.BESS_DURATION_HOURS,
                     "price_mult": pm,
                     "mean_tou_effective": float(np.mean(data.tou_price) * pm),
                 },
@@ -454,30 +520,90 @@ def run_sensitivity_2d(data: MicrogridData, out_dir: Path) -> pd.DataFrame:
     return df_sens
 
 
-def run_stress_cases(data: MicrogridData, out_dir: Path) -> pd.DataFrame:
+def run_stress_cases(
+    data: MicrogridData,
+    out_dir: Path,
+    fixed_opt_pv_kw: float = 0.0,
+    fixed_opt_p_kw: float = 0.0,
+) -> pd.DataFrame:
     """
     Group-of-5 Addition #2 (Resilience Analysis) & Stress Cases:
-    - Constrained grid capacity (70% of G_max = 11,620 kW) in Year 1 & future demand growth
-    - Peak summer 4-hour provincial grid outage (13:00-17:00 on peak load day)
+    - Exact MS 2 Resilience Stress Test (Eqs. 5-8): Hold optimal K^{PV}, K^P fixed under
+      4-hr peak disruption window with grid loss fraction rho in {0.0, 0.25, 0.50}
+    - Constrained grid capacity (70% of G_max) in Year 1
+    - Un-upgraded (frozen 16,600 kW) grid under 2.2%/yr demand growth (with/without flex)
+    - Peak summer 4-hour complete outage (rho=1.0, 13:00-17:00) comparing Baseline vs. Optimal vs. Forced BESS
     """
     base_params = config.MicrogridParams()
     records: List[Dict[str, Any]] = []
 
     peak_t = int(np.argmax(data.demand_kw))
     peak_day_idx = int(data.calendar.loc[peak_t, "day_idx"])
-    # 4-hour afternoon outage window (13:00-17:00 = hours 14..17 -> offsets 13, 14, 15, 16)
     outage_hrs = [peak_day_idx * 24 + h for h in (13, 14, 15, 16)]
     outage_window_start = max(0, (peak_day_idx - 1) * 24)
     outage_window_end = min(len(data.demand_kw), (peak_day_idx + 1) * 24)
 
     print("\n=== Running Resilience & Stress Cases ===")
     stress_specs = [
+        # Exact MS 2 Stress Test Eqs. (5)-(8): fixed optimal design, rho in {0, 0.25, 0.50}
+        (
+            "ms2_resilience_rho0",
+            "MS2 Stress Test (Eqs. 5-8): Fixed Optimal Design, rho=0.00 (Normal Grid)",
+            base_params,
+            config.ModelConfig(
+                objective="min_unserved",
+                enable_demand_growth=True,
+                use_binary_bess_dispatch=False,
+                fixed_k_pv_kw=fixed_opt_pv_kw,
+                fixed_k_p_kw=fixed_opt_p_kw,
+                outage_hours=outage_hrs,
+                disruption_loss_frac=0.0,
+                allow_load_shedding=True,
+            ),
+            1.0,
+            False,
+        ),
+        (
+            "ms2_resilience_rho25",
+            "MS2 Stress Test (Eqs. 5-8): Fixed Optimal Design, rho=0.25 (Moderate Disruption)",
+            base_params,
+            config.ModelConfig(
+                objective="min_unserved",
+                enable_demand_growth=True,
+                use_binary_bess_dispatch=False,
+                fixed_k_pv_kw=fixed_opt_pv_kw,
+                fixed_k_p_kw=fixed_opt_p_kw,
+                outage_hours=outage_hrs,
+                disruption_loss_frac=0.25,
+                allow_load_shedding=True,
+            ),
+            0.75,
+            True,
+        ),
+        (
+            "ms2_resilience_rho50",
+            "MS2 Stress Test (Eqs. 5-8): Fixed Optimal Design, rho=0.50 (Severe Disruption)",
+            base_params,
+            config.ModelConfig(
+                objective="min_unserved",
+                enable_demand_growth=True,
+                use_binary_bess_dispatch=False,
+                fixed_k_pv_kw=fixed_opt_pv_kw,
+                fixed_k_p_kw=fixed_opt_p_kw,
+                outage_hours=outage_hrs,
+                disruption_loss_frac=0.50,
+                allow_load_shedding=True,
+            ),
+            0.50,
+            True,
+        ),
         (
             "stress_grid70_baseline",
-            "Baseline UW under 70% Grid Capacity (11,620 kW)",
+            "Year-1 Baseline UW under 70% Grid Capacity (11,620 kW)",
             base_params,
             config.ModelConfig(
                 force_zero_assets=True,
+                enable_demand_growth=False,
                 use_binary_bess_dispatch=False,
                 grid_capacity_scale=0.70,
                 allow_load_shedding=True,
@@ -487,9 +613,10 @@ def run_stress_cases(data: MicrogridData, out_dir: Path) -> pd.DataFrame:
         ),
         (
             "stress_grid70_optimal",
-            "Optimal Microgrid under 70% Grid Capacity (11,620 kW)",
+            "Year-1 Optimal Microgrid under 70% Grid Capacity (11,620 kW)",
             base_params,
             config.ModelConfig(
+                enable_demand_growth=False,
                 use_binary_bess_dispatch=False,
                 grid_capacity_scale=0.70,
                 allow_load_shedding=True,
@@ -498,40 +625,42 @@ def run_stress_cases(data: MicrogridData, out_dir: Path) -> pd.DataFrame:
             False,
         ),
         (
-            "stress_grid70_growth",
-            "Optimal Microgrid: 70% Grid Cap + 1.5%/yr Demand Growth",
+            "stress_frozen_grid_growth",
+            "MS2 Growth (2.2%/yr) WITHOUT Grid Upgrade (Frozen 16.6 MW cap)",
             base_params,
             config.ModelConfig(
-                use_binary_bess_dispatch=False,
-                grid_capacity_scale=0.70,
                 enable_demand_growth=True,
+                scale_grid_with_growth=False,
+                use_binary_bess_dispatch=False,
                 allow_load_shedding=True,
             ),
-            0.70,
+            1.0,
             False,
         ),
         (
-            "stress_grid70_growth_flex",
-            "Optimal Microgrid: 70% Grid Cap + 1.5%/yr Growth + Demand Flex",
+            "stress_frozen_grid_growth_flex",
+            "MS2 Growth (2.2%/yr) WITHOUT Grid Upgrade + Demand Flex (+/-5%)",
             base_params,
             config.ModelConfig(
-                use_binary_bess_dispatch=False,
-                grid_capacity_scale=0.70,
                 enable_demand_growth=True,
+                scale_grid_with_growth=False,
                 enable_demand_flexibility=True,
+                use_binary_bess_dispatch=False,
                 allow_load_shedding=True,
             ),
-            0.70,
+            1.0,
             False,
         ),
         (
             "stress_outage4h_baseline",
-            "4-Hr Summer Peak Grid Outage: Baseline UW",
+            "4-Hr Summer Peak Complete Outage (rho=1.0): Baseline UW",
             base_params,
             config.ModelConfig(
                 force_zero_assets=True,
+                enable_demand_growth=False,
                 use_binary_bess_dispatch=False,
                 outage_hours=outage_hrs,
+                disruption_loss_frac=1.0,
                 allow_load_shedding=True,
             ),
             1.0,
@@ -539,11 +668,13 @@ def run_stress_cases(data: MicrogridData, out_dir: Path) -> pd.DataFrame:
         ),
         (
             "stress_outage4h_optimal",
-            "4-Hr Summer Peak Grid Outage: Optimal Microgrid (VOLL=$10/kWh)",
+            "4-Hr Summer Peak Complete Outage (rho=1.0): Optimal Microgrid",
             base_params,
             config.ModelConfig(
+                enable_demand_growth=False,
                 use_binary_bess_dispatch=False,
                 outage_hours=outage_hrs,
+                disruption_loss_frac=1.0,
                 allow_load_shedding=True,
             ),
             1.0,
@@ -551,11 +682,13 @@ def run_stress_cases(data: MicrogridData, out_dir: Path) -> pd.DataFrame:
         ),
         (
             "stress_outage4h_resilient_bess",
-            "4-Hr Summer Peak Grid Outage: Forced Resilient BESS (K_E>=25 MWh)",
+            "4-Hr Summer Peak Complete Outage (rho=1.0): Forced BESS (K_E>=25 MWh)",
             base_params,
             config.ModelConfig(
+                enable_demand_growth=False,
                 use_binary_bess_dispatch=False,
                 outage_hours=outage_hrs,
+                disruption_loss_frac=1.0,
                 force_bess_installed=True,
                 min_bess_energy_kwh=25000.0,
                 allow_load_shedding=True,
@@ -566,6 +699,12 @@ def run_stress_cases(data: MicrogridData, out_dir: Path) -> pd.DataFrame:
     ]
 
     for exp_id, desc, p_obj, cfg, g_scale, is_outage in stress_specs:
+        save_win = exp_id in (
+            "stress_grid70_optimal",
+            "stress_outage4h_baseline",
+            "stress_outage4h_optimal",
+            "stress_outage4h_resilient_bess",
+        )
         rec, sol = _run_and_log(
             exp_id,
             "stress_resilience",
@@ -573,20 +712,112 @@ def run_stress_cases(data: MicrogridData, out_dir: Path) -> pd.DataFrame:
             data,
             p_obj,
             cfg,
+            keep_dispatch_df=save_win,
             extra={"grid_capacity_scale": g_scale, "has_4h_outage": is_outage},
         )
         records.append(rec)
-        if exp_id in ("stress_outage4h_baseline", "stress_outage4h_optimal", "stress_outage4h_resilient_bess"):
+        if exp_id == "stress_grid70_optimal":
+            summer_week_start = max(0, (peak_day_idx - 3) * 24)
+            summer_week_end = min(len(data.demand_kw), summer_week_start + 168)
+            _save_dispatch_sample(
+                sol,
+                data,
+                out_dir / "dispatch" / "dispatch_bess_active_summer_week.csv",
+                milestone_year=1,
+                hours_range=(summer_week_start, summer_week_end),
+            )
+            sol.dispatch_df = None
+        elif save_win:
             _save_dispatch_sample(
                 sol,
                 data,
                 out_dir / "dispatch" / f"dispatch_{exp_id}_window.csv",
+                milestone_year=1,
                 hours_range=(outage_window_start, outage_window_end),
             )
+            sol.dispatch_df = None
 
     df_stress = pd.DataFrame(records)
     df_stress.to_csv(out_dir / "stress_cases.csv", index=False)
     return df_stress
+
+
+def run_rep_year_benchmark(data: MicrogridData, df_core: pd.DataFrame, out_dir: Path) -> pd.DataFrame:
+    """
+    Record build & solve time when using representative years (4 blocks {1,10,20,30})
+    vs. not using them (1 static year & all 30 individual years {1..30}).
+    """
+    base_params = config.MicrogridParams()
+    rows: List[Dict[str, Any]] = []
+
+    for exp_id, label, n_yrs in [
+        ("optimal_year1_relaxed", "Full 8,760h — Single Static Year (no rep years)", 1),
+        ("optimal_ms2_relaxed", "Full 8,760h — 4 Representative Years {1,10,20,30}", 4),
+    ]:
+        sub = df_core[df_core["experiment_id"] == exp_id]
+        if len(sub):
+            r = sub.iloc[0]
+            rows.append(
+                {
+                    "horizon_scope": "Full 8,760h",
+                    "approach": label,
+                    "operating_years_modeled": n_yrs,
+                    "stage2_timestep_blocks": n_yrs * 3 * 8760,
+                    "build_time_sec": float(r["build_time_sec"]),
+                    "solve_time_sec": float(r["solve_time_sec"]),
+                    "total_time_sec": round(float(r["build_time_sec"]) + float(r["solve_time_sec"]), 3),
+                    "total_discounted_cost_cad": float(r["total_discounted_cost_cad"]),
+                }
+            )
+
+    week_data = _slice_data(data, 168)
+    print("\n=== Running Representative-Year Scaling Benchmark (1-Week Slice: 1 vs 4 vs 30 Years) ===")
+    bench_specs = [
+        (
+            "1-Week 168h — Single Static Year (no rep years)",
+            1,
+            base_params,
+            config.ModelConfig(enable_demand_growth=False, use_binary_bess_dispatch=False),
+        ),
+        (
+            "1-Week 168h — 4 Representative Years {1,10,20,30}",
+            4,
+            base_params,
+            config.ModelConfig(enable_demand_growth=True, use_binary_bess_dispatch=False),
+        ),
+        (
+            "1-Week 168h — All 30 Individual Years {1..30} (exact)",
+            30,
+            replace(
+                base_params,
+                milestone_years=tuple(range(1, 31)),
+                milestone_blocks={y: (y, y) for y in range(1, 31)},
+            ),
+            config.ModelConfig(enable_demand_growth=True, use_binary_bess_dispatch=False),
+        ),
+    ]
+    for label, n_yrs, p_obj, cfg in bench_specs:
+        sol = solve_microgrid(week_data, params=p_obj, cfg=cfg, strict_validation=True, keep_dispatch_df=False)
+        print(
+            f"  {label:<54s} | build={sol.build_time_sec:5.2f}s | solve={sol.solve_time_sec:5.2f}s | "
+            f"Cost=${sol.total_discounted_cost_cad/1e6:7.2f}M"
+        )
+        rows.append(
+            {
+                "horizon_scope": "1-Week 168h",
+                "approach": label,
+                "operating_years_modeled": n_yrs,
+                "stage2_timestep_blocks": n_yrs * 3 * 168,
+                "build_time_sec": round(sol.build_time_sec, 3),
+                "solve_time_sec": round(sol.solve_time_sec, 3),
+                "total_time_sec": round(sol.build_time_sec + sol.solve_time_sec, 3),
+                "total_discounted_cost_cad": round(sol.total_discounted_cost_cad, 2),
+            }
+        )
+
+    df_bench = pd.DataFrame(rows)
+    df_bench.to_csv(out_dir / "rep_year_benchmark.csv", index=False)
+    return df_bench
 
 
 def _fmt_gap(val: Any) -> str:
@@ -598,12 +829,14 @@ def _fmt_gap(val: Any) -> str:
 def generate_readable_report(out_dir: Path) -> tuple[Path, Path]:
     """
     Create clean, self-explanatory human-readable summary files from `results/*.csv`:
-      - `results/RESULTS_SUMMARY.md`  (GitHub-flavored Markdown tables & explanations)
-      - `results/experiment_summary.txt` (Plain-text formatted tables for quick reading)
+      - `results/RESULTS_SUMMARY.md`
+      - `results/experiment_summary.txt`
     """
     df_core = pd.read_csv(out_dir / "core_experiments.csv")
     df_sens = pd.read_csv(out_dir / "sensitivity_2d.csv")
     df_stress = pd.read_csv(out_dir / "stress_cases.csv")
+    bench_path = out_dir / "rep_year_benchmark.csv"
+    df_bench = pd.read_csv(bench_path) if bench_path.exists() else None
     manifest = json.loads((out_dir / "experiment_manifest.json").read_text(encoding="utf-8"))
 
     def _to_md_table(df_in: pd.DataFrame) -> str:
@@ -616,12 +849,11 @@ def generate_readable_report(out_dir: Path) -> tuple[Path, Path]:
             lines.append("| " + " | ".join(str(row[c]) for c in headers) + " |")
         return "\n".join(lines)
 
-    # 1. Core scenarios view
     core_view = pd.DataFrame(
         {
             "Scenario ID": df_core["experiment_id"],
             "What Was Tested": df_core["description"],
-            "Solver": df_core["solver_used"] if "solver_used" in df_core.columns else "highs",
+            "Solver": df_core["solver_used"],
             "Status": df_core["status"],
             "Solve (s)": df_core["solve_time_sec"].map(lambda v: f"{v:.2f}"),
             "PV (kW)": df_core["k_pv_kw"].map(lambda v: f"{v:,.0f}"),
@@ -629,17 +861,16 @@ def generate_readable_report(out_dir: Path) -> tuple[Path, Path]:
             "BESS P (kW)": df_core["k_p_kw"].map(lambda v: f"{v:,.0f}"),
             "Peak Grid (MW)": (df_core["g_peak_kw"] / 1e3).map(lambda v: f"{v:.2f}"),
             "30-Yr Cost ($M)": (df_core["total_discounted_cost_cad"] / 1e6).map(lambda v: f"${v:,.2f}M"),
-            "Savings vs Base ($M)": (df_core["savings_vs_baseline_cad"] / 1e6).map(lambda v: f"${v:+,.2f}M"),
+            "Savings vs MS2 Base ($M)": (df_core["savings_vs_baseline_cad"] / 1e6).map(lambda v: f"${v:+,.2f}M"),
             "CO2 (t/yr)": df_core["expected_annual_co2_tonnes"].map(lambda v: f"{v:,.0f}"),
-            "CO2 Red (%)": df_core["co2_reduction_vs_baseline_pct"].map(lambda v: f"{v:+.1f}%"),
+            "PV Export (MWh/yr)": df_core["expected_annual_pv_exported_mwh"].map(lambda v: f"{v:,.1f}"),
             "Valid": df_core["validation_passed"].map(lambda v: "PASS" if v else "FAIL"),
         }
     )
 
-    # 2. Tractability comparison table
     tract_ids = [
-        "optimal_base_relaxed",
-        "optimal_base_full_milp",
+        "optimal_year1_relaxed",
+        "optimal_year1_full_milp",
         "forced_bess_5000_relaxed",
         "forced_bess_5000_full_milp",
     ]
@@ -656,18 +887,23 @@ def generate_readable_report(out_dir: Path) -> tuple[Path, Path]:
         }
     )
 
-    # 3. 2D sensitivity pivoted matrices
+    piv_pv = df_sens.pivot(index="price_mult", columns="bess_cost_mult", values="k_pv_kw")
+    piv_pv.index = [f"TOU+WMS x{r:.2f}" for r in piv_pv.index]
+    piv_pv.columns = [f"BESS x{c:.2f}" for c in piv_pv.columns]
+    piv_pv_fmt = piv_pv.map(lambda v: f"{v:,.0f} kW").reset_index(names="Electricity Price \\ BESS Cost")
+
     piv_ke = df_sens.pivot(index="price_mult", columns="bess_cost_mult", values="k_e_kwh")
-    piv_ke.index = [f"TOU x{r:.2f}" for r in piv_ke.index]
-    piv_ke.columns = [f"BESS x{c:.2f} (${config.C_E_PER_KWH*c:,.0f}/kWh)" for c in piv_ke.columns]
-    piv_ke_fmt = piv_ke.map(lambda v: f"{v:,.0f} kWh").reset_index(names="Electricity Price \\ BESS Cost")
+    piv_ke.index = [f"TOU+WMS x{r:.2f}" for r in piv_ke.index]
+    piv_ke.columns = [f"BESS x{c:.2f} (${config.C_P_PER_KW*c:,.0f}/kW)" for c in piv_ke.columns]
+    piv_ke_fmt = piv_ke.map(lambda v: f"{(0.0 if abs(v) < 0.5 else v):,.0f} kWh").reset_index(
+        names="Electricity Price \\ BESS Cost"
+    )
 
     piv_cost = df_sens.pivot(index="price_mult", columns="bess_cost_mult", values="total_discounted_cost_cad") / 1e6
-    piv_cost.index = [f"TOU x{r:.2f}" for r in piv_cost.index]
+    piv_cost.index = [f"TOU+WMS x{r:.2f}" for r in piv_cost.index]
     piv_cost.columns = [f"BESS x{c:.2f}" for c in piv_cost.columns]
     piv_cost_fmt = piv_cost.map(lambda v: f"${v:,.2f}M").reset_index(names="Electricity Price \\ BESS Cost")
 
-    # 4. Stress & resilience table
     stress_view = pd.DataFrame(
         {
             "Stress Case ID": df_stress["experiment_id"],
@@ -677,39 +913,61 @@ def generate_readable_report(out_dir: Path) -> tuple[Path, Path]:
             "BESS E (kWh)": df_stress["k_e_kwh"].map(lambda v: f"{v:,.0f}"),
             "BESS P (kW)": df_stress["k_p_kw"].map(lambda v: f"{v:,.0f}"),
             "Unserved (MWh/yr)": df_stress["expected_annual_unserved_mwh"].map(lambda v: f"{v:,.2f}"),
+            "Served (%)": df_stress["pct_demand_served"].map(lambda v: f"{v:.3f}%"),
             "30-Yr Cost ($M)": (df_stress["total_discounted_cost_cad"] / 1e6).map(lambda v: f"${v:,.2f}M"),
             "CO2 (t/yr)": df_stress["expected_annual_co2_tonnes"].map(lambda v: f"{v:,.0f}"),
             "Valid": df_stress["validation_passed"].map(lambda v: "PASS" if v else "FAIL"),
         }
     )
 
+    bench_view = None
+    if df_bench is not None and len(df_bench):
+        bench_view = pd.DataFrame(
+            {
+                "Scope": df_bench["horizon_scope"],
+                "Approach": df_bench["approach"],
+                "Years Modeled": df_bench["operating_years_modeled"],
+                "Stage-2 Steps": df_bench["stage2_timestep_blocks"].map(lambda v: f"{v:,}"),
+                "Build (s)": df_bench["build_time_sec"].map(lambda v: f"{v:.2f}"),
+                "Solve (s)": df_bench["solve_time_sec"].map(lambda v: f"{v:.2f}"),
+                "Total (s)": df_bench["total_time_sec"].map(lambda v: f"{v:.2f}"),
+                "30-Yr Cost ($M)": (df_bench["total_discounted_cost_cad"] / 1e6).map(lambda v: f"${v:,.2f}M"),
+            }
+        )
+
     md_sections = [
-        "# UW Campus Microgrid Optimization — Experiment Results Summary (MSE 332)",
+        "# UW Campus Microgrid Optimization — Experiment Results Summary (MSE 332 MS 2)",
         "",
-        "## Model Assumptions & Verified Parameters",
-        f"- **Planning Horizon:** `{manifest['planning_horizon_years']}` years | **Discount Rate:** `{manifest['discount_rate']*100:.1f}%` | **Annuity Factor A:** `{manifest['discount_factor_A']:.4f}`",
-        f"- **Asset Caps:** Rooftop PV <= `{config.P_PV_MAX_KW:,.0f} kW` | BESS Energy <= `{config.E_MAX_KWH:,.0f} kWh` | BESS Power <= `{config.P_MAX_KW:,.0f} kW` | Grid <= `{config.G_MAX_KW:,.0f} kW`",
-        f"- **Cost Assumptions (MS 2 Fixed):** PV `${config.C_PV_PER_KW:,.0f}/kW`, BESS Energy `${config.C_E_PER_KWH:,.0f}/kWh`, BESS Power `${config.C_P_PER_KW:,.0f}/kW`, BESS Fixed `${config.F_B_FIXED:,.0f}`, Degradation `${config.C_DEG_PER_KWH:.2f}/kWh`",
+        "## Model Assumptions & MS 2 Parameters (`MSE 332 MS 2  (1).pdf`)",
+        f"- **Planning Horizon:** `{manifest['planning_horizon_years']}` years (2030–2059) | **Real Discount Rate r:** `{manifest['discount_rate']*100:.1f}%` | **Annuity Factor A:** `{manifest['discount_factor_A']:.4f}`",
+        f"- **Representative Years:** `{list(config.DEFAULT_MILESTONE_YEARS)}` (`1–5`, `6–15`, `16–25`, `26–30`) | **Demand & Grid Growth gamma:** `{config.DEMAND_GROWTH_RATE*100:.1f}%/yr` | **PV Deg omega:** `{config.PV_DEGRADATION_RATE*100:.1f}%/yr` | **BESS Fade delta:** `{config.BATTERY_FADE_RATE*100:.1f}%/yr` (2050 yr-21 replacement -> age `0, 9, 19, 9`)",
+        f"- **Asset & Grid Limits:** Rooftop PV <= `{config.P_PV_MAX_KW:,.0f} kW` | 4-hr BESS (`K_E = 4*K_P`) <= `{config.E_MAX_KWH:,.0f} kWh` / `{config.P_MAX_KW:,.0f} kW` | Base Grid <= `{config.G_MAX_KW:,.0f} kW` | Max Export <= `{config.X_MAX_KW:,.0f} kW`",
+        f"- **Costs, Tariff & Emissions:** PV `${config.C_PV_PER_KW:,.0f}/kW` + `${config.PV_OM_PER_KW_YR:,.0f}/kW-yr` O&M | 4-hr BESS `${config.C_P_PER_KW:,.0f}/kW` + `${config.C_R_PER_KW:,.2f}/kW` (2050 replace) + `${config.BESS_OM_PER_KW_YR:,.0f}/kW-yr` O&M | OEB TOU+WMS `${config.TOU_RATES_CAD_PER_KWH['off_peak']:.3f}/${config.TOU_RATES_CAD_PER_KWH['mid_peak']:.3f}/${config.TOU_RATES_CAD_PER_KWH['on_peak']:.3f}/kWh` | Ontario Grid CO2e `{config.GRID_CO2_KG_PER_KWH:.3f} kg/kWh` | Flex `+/-{config.DEMAND_FLEX_FRAC*100:.0f}%`",
         f"- **Validation Audit:** Core `{manifest['core_runs']}` runs (`{'ALL PASS' if manifest['all_validations_passed_core'] else 'FAIL'}`), 2D Sensitivity `{manifest['sensitivity_runs']}` runs (`{'ALL PASS' if manifest['all_validations_passed_sens'] else 'FAIL'}`), Stress `{manifest['stress_runs']}` runs (`{'ALL PASS' if manifest['all_validations_passed_stress'] else 'FAIL'}`)",
         "",
         "---",
         "",
-        "## 1. Core Scenarios, Group-of-5 Extensions, Alternative Objectives & Tariffs",
-        "Shows optimal sizing, 30-year discounted system cost (CAPEX + OPEX), savings vs. existing UW baseline, annual CO2e emissions, and validation.",
+        "## 1. Core MS 2 Scenarios, Discount-Rate Tests, Group-of-5, Objectives & Tariffs",
         "",
         _to_md_table(core_view),
         "",
         "---",
         "",
         "## 2. Solver Tractability: Full Binary MILP vs. LP-Relaxed BESS Dispatch",
-        "Compares full MILP (26,280 binary charge/discharge variables `u_{t,s}`) against LP-relaxed dispatch (`u_{t,s}` dropped, Stage-1 binary `b` kept). `Max Simul qc*qd = 0.00e+00` confirms exact zero simultaneous charge/discharge post-solve.",
         "",
         _to_md_table(tract_view),
         "",
+        "### 2B. Representative Years vs. Single-Year / Full 30-Year Solve Time",
+        "",
+        _to_md_table(bench_view) if bench_view is not None else "_Benchmark not yet generated._",
+        "",
         "---",
         "",
-        "## 3. Two-Parameter Sensitivity Sweep (BESS Capital Cost vs. TOU Electricity Price)",
-        "### Optimal BESS Energy Capacity `K_E` (kWh) — Adoption Boundary",
+        "## 3. Two-Parameter Sensitivity Sweep (Year-1 Static: BESS Cost vs. TOU+WMS Price)",
+        "### Optimal Solar PV Capacity `K_PV` (kW)",
+        _to_md_table(piv_pv_fmt),
+        "",
+        "### Optimal BESS Energy Capacity `K_E` (kWh)",
         _to_md_table(piv_ke_fmt),
         "",
         "### Total 30-Year Discounted System Cost ($M CAD)",
@@ -717,26 +975,23 @@ def generate_readable_report(out_dir: Path) -> tuple[Path, Path]:
         "",
         "---",
         "",
-        "## 4. Resilience & Stress Cases (70% Constrained Grid, 1.5%/yr Growth & 4-Hr Outage)",
-        "Evaluates unserved load (`MWh/yr`, priced at `$10/kWh` VOLL when shedding is required) and microgrid investment under constrained provincial grid supply and peak summer outage.",
+        "## 4. Resilience & Stress Cases (70% Grid Cap, Frozen-Grid Growth & 4-Hr Outage)",
         "",
         _to_md_table(stress_view),
         "",
     ]
 
-    md_text = "\n".join(md_sections)
     md_path = out_dir / "RESULTS_SUMMARY.md"
-    md_path.write_text(md_text, encoding="utf-8")
+    md_path.write_text("\n".join(md_sections), encoding="utf-8")
 
-    # Plain-text formatted report using pandas to_string for aligned fixed-width readability
     txt_sections = [
         "=" * 100,
-        "UW CAMPUS MICROGRID OPTIMIZATION — CLEAN EXPERIMENT SUMMARY (MSE 332)",
+        "UW CAMPUS MICROGRID OPTIMIZATION — MS 2 EXPERIMENT SUMMARY (MSE 332)",
         "=" * 100,
-        f"Horizon: {manifest['planning_horizon_years']} yrs | Discount rate: {manifest['discount_rate']*100:.1f}% (A={manifest['discount_factor_A']:.4f})",
+        f"Horizon: {manifest['planning_horizon_years']} yrs | r={manifest['discount_rate']*100:.1f}% (A={manifest['discount_factor_A']:.4f}) | gamma={config.DEMAND_GROWTH_RATE*100:.1f}%/yr | delta={config.BATTERY_FADE_RATE*100:.1f}%/yr",
         f"Validation: Core={manifest['all_validations_passed_core']}, Sensitivity={manifest['all_validations_passed_sens']}, Stress={manifest['all_validations_passed_stress']}",
         "",
-        "1. CORE SCENARIOS, GROUP-OF-5, ALTERNATIVE OBJECTIVES & TARIFF COMPARISON",
+        "1. CORE SCENARIOS, DISCOUNT SENSITIVITY, GROUP-OF-5, ALT OBJECTIVES & TARIFFS",
         "-" * 100,
         core_view.to_string(index=False),
         "",
@@ -744,11 +999,19 @@ def generate_readable_report(out_dir: Path) -> tuple[Path, Path]:
         "-" * 100,
         tract_view.to_string(index=False),
         "",
-        "3A. 2D SENSITIVITY: OPTIMAL BESS ENERGY CAPACITY K_E (kWh)",
+        "2B. REPRESENTATIVE YEARS vs. SINGLE-YEAR / FULL 30-YEAR SOLVE TIME",
+        "-" * 100,
+        bench_view.to_string(index=False) if bench_view is not None else "Not generated.",
+        "",
+        "3A. 2D SENSITIVITY: OPTIMAL PV CAPACITY K_PV (kW)",
+        "-" * 100,
+        piv_pv_fmt.to_string(index=False),
+        "",
+        "3B. 2D SENSITIVITY: OPTIMAL BESS ENERGY CAPACITY K_E (kWh)",
         "-" * 100,
         piv_ke_fmt.to_string(index=False),
         "",
-        "3B. 2D SENSITIVITY: TOTAL 30-YR DISCOUNTED COST ($M CAD)",
+        "3C. 2D SENSITIVITY: TOTAL 30-YR DISCOUNTED COST ($M CAD)",
         "-" * 100,
         piv_cost_fmt.to_string(index=False),
         "",
@@ -781,16 +1044,24 @@ def main() -> None:
     data = load_microgrid_data()
     _export_input_summaries(data, out_dir)
 
-    print("\n=== Running Core Experiments ===")
+    print("\n=== Running Core Experiments (MS 2 Formulation + Sub-Studies) ===")
     df_core = run_core_experiments(data, out_dir)
+    opt_row = df_core[df_core["experiment_id"] == "optimal_ms2_relaxed"].iloc[0]
     df_sens = run_sensitivity_2d(data, out_dir)
-    df_stress = run_stress_cases(data, out_dir)
+    df_stress = run_stress_cases(
+        data,
+        out_dir,
+        fixed_opt_pv_kw=float(opt_row["k_pv_kw"]),
+        fixed_opt_p_kw=float(opt_row["k_p_kw"]),
+    )
+    run_rep_year_benchmark(data, df_core, out_dir)
 
-    # Save JSON manifest of run metadata
     manifest = {
         "planning_horizon_years": config.PLANNING_HORIZON_YEARS,
         "discount_rate": config.DISCOUNT_RATE,
         "discount_factor_A": config.discount_factor(),
+        "demand_growth_rate": config.DEMAND_GROWTH_RATE,
+        "battery_fade_rate": config.BATTERY_FADE_RATE,
         "core_runs": len(df_core),
         "sensitivity_runs": len(df_sens),
         "stress_runs": len(df_stress),

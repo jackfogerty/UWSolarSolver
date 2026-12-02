@@ -1,10 +1,12 @@
 {
   "planning_horizon_years": 30,
-  "discount_rate": 0.05,
-  "discount_factor_A": 15.37245102688283,
+  "discount_rate": 0.07,
+  "discount_factor_A": 12.409041183505854,
+  "demand_growth_rate": 0.022,
+  "battery_fade_rate": 0.02,
   "core_runs": 16,
   "sensitivity_runs": 20,
-  "stress_runs": 7,
+  "stress_runs": 10,
   "all_validations_passed_core": true,
   "all_validations_passed_sens": true,
   "all_validations_passed_stress": true

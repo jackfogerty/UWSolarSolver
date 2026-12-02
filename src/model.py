@@ -3,23 +3,28 @@ Two-Stage Stochastic Mixed-Integer Linear Programming (MILP) Model for the
 University of Waterloo (UW) Campus Microgrid (MSE 332).
 
 Every constraint below is annotated with its Equation number/name corresponding
-to the mathematical formulation in the final report:
-- Eq. (0a-0d): Objective variants (Cost, Grid Energy, Peak Grid, Carbon)
-- Eq. (1):     Hourly power balance
-- Eq. (2):     Solar PV generation upper bound
-- Eq. (3):     Provincial grid import capacity & outage limit
-- Eq. (4):     Cyclic Battery Energy Storage System (BESS) state-of-charge (SOC)
-- Eq. (5):     BESS energy capacity limit
-- Eq. (6a-6b): BESS charge and discharge power rating limits
-- Eq. (7a-7b): Non-simultaneous BESS charge/discharge (optional binary u_{y,s,t})
-- Eq. (8a-8e): Stage-1 design capacity bounds & optional BESS/baseline overrides
-- Eq. (9a-9b): Demand flexibility bounds & daily demand energy conservation
-- Eq. (10):    Peak grid import epigraph constraint
+to the mathematical formulation in the MSE 332 MS 2 report:
+- Objective Eq. (2):  Total discounted cost minimization (CAPEX + 2050 BESS replacement + O&M + Grid)
+- Alt Objectives:     Min grid energy, min peak grid, min physical CO2e (Eq. 4), min unserved load (Stress Eq. 8)
+- Constraint (1):     Hourly power balance (with solar export & optional stress-test unserved load)
+- Constraint (2):     Solar PV generation limit with annual panel degradation (1 - omega)^(k-1)
+- Constraint (3):     Provincial grid import limit G^{max}*(1+gamma)^(k-1) & stress-test Eq. (5)
+- Constraint (4):     Cyclic BESS state-of-charge (SOC) dynamics (e_{0,s,k} = e_{8760,s,k})
+- Constraint (5):     BESS energy capacity limit with calendar fade (1 - delta)^{a_k} (2050 reset)
+- Constraint (6a-6b): BESS charge and discharge power rating limits
+- Constraint (7a-7b): Non-simultaneous BESS charge/discharge (optional binary u_{t,s,k})
+- Constraint (8a-8e): Stage-1 design capacity bounds & optional BESS/baseline/fixed overrides
+- Constraint (9a-9b): Solar grid export limits (x_{t,s,k} <= p_{t,s,k}, x_{t,s,k} <= X^{max})
+- Constraint (10):    4-hour BESS sizing coupling (K^E = 4 * K^P)
+- Constraint (11-12): Demand flexibility hourly bounds (+/-lambda) & daily energy conservation
+- Stress Eqs. (5-8):  Fractional grid disruption (rho), unserved demand limit & minimization
+- Epigraph Eq. (13):  Peak grid import epigraph constraint (for min_peak_grid objective)
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import gc
 import os
 from pathlib import Path
 import sys
@@ -37,7 +42,7 @@ import config
 from data_loader import MicrogridData, get_grid_price_vector
 
 
-VALID_OBJECTIVES = ("min_cost", "min_grid_energy", "min_peak_grid", "min_carbon")
+VALID_OBJECTIVES = ("min_cost", "min_grid_energy", "min_peak_grid", "min_carbon", "min_unserved")
 
 
 @dataclass
@@ -63,6 +68,7 @@ class MicrogridSolution:
     capex_total_cad: float
     capex_pv_cad: float
     capex_bess_cad: float
+    capex_bess_replacement_cad: float
     opex_grid_discounted_cad: float
     opex_deg_discounted_cad: float
     opex_om_discounted_cad: float
@@ -74,6 +80,7 @@ class MicrogridSolution:
     expected_annual_demand_mwh: float
     expected_annual_grid_mwh: float
     expected_annual_pv_used_mwh: float
+    expected_annual_pv_exported_mwh: float
     expected_annual_pv_curtailed_mwh: float
     expected_annual_bess_discharge_mwh: float
     expected_annual_unserved_mwh: float
@@ -93,29 +100,77 @@ def _get_milestone_schedule(
     params: config.MicrogridParams,
     cfg: config.ModelConfig,
     n_hours: int,
-) -> Tuple[List[int], Dict[int, float], Dict[int, float]]:
+) -> Tuple[
+    List[int],
+    Dict[int, float],
+    Dict[int, float],
+    Dict[int, float],
+    Dict[int, float],
+    Dict[int, float],
+    Dict[int, float],
+    Dict[int, float],
+]:
     """
-    Determine representative milestone years, their present-value discount weights,
-    and demand escalation factors.
-
-    If `n_hours < 8760` (e.g., a 1-week sanity slice), weights are scaled by
-    `8760 / n_hours` so annualized OPEX remains commensurate with 30-year CAPEX.
+    Determine representative operating years k in K = {1, 10, 20, 30}:
+      - raw_weights:  w_k = sum_{y in Y_k} 1/(1+r)^y (for O&M and CAPEX balance)
+      - op_weights:   w_k * (8760 / n_hours) (scales sub-annual slices for OPEX)
+      - phys_counts:  |Y_k| (physical calendar years per block, for Eq. 4 emissions)
+      - demand_scales: (1 + gamma)^(k-1)
+      - grid_scales:   (1 + gamma)^(k-1) if scale_grid_with_growth else 1
+      - fade_scales:   (1 - delta)^{a_k} with a_k = (k-1) % 20 on year-21 replacement
+      - pv_deg_scales: (1 - omega)^(k-1) if enable_pv_degradation else 1
     """
     horizon_scale = float(config.HOURS_PER_YEAR) / float(n_hours)
     if cfg.enable_demand_growth:
         raw_weights = config.milestone_year_weights(
-            params.milestone_years, params.years, params.discount_rate
+            params.milestone_years, params.years, params.discount_rate, params.milestone_blocks
+        )
+        raw_counts = config.milestone_year_counts(
+            params.milestone_years, params.years, params.milestone_blocks
         )
         years = list(params.milestone_years)
-        weights = {y: raw_weights[y] * horizon_scale for y in years}
-        # Eq. (Demand Growth): D_{t,y} = D_t * (1 + g)^y
-        scales = {y: (1.0 + params.demand_growth_rate) ** y for y in years}
+        op_weights = {k: raw_weights[k] * horizon_scale for k in years}
+        phys_counts = {k: float(raw_counts[k]) for k in years}
+        demand_scales = {k: (1.0 + params.demand_growth_rate) ** (k - 1) for k in years}
+        grid_scales = {
+            k: ((1.0 + params.demand_growth_rate) ** (k - 1) if cfg.scale_grid_with_growth else 1.0)
+            for k in years
+        }
+        fade_scales = {}
+        for k in years:
+            if cfg.enable_battery_fade:
+                age_k = (
+                    (k - 1) % params.battery_lifetime_years
+                    if cfg.enable_battery_replacement
+                    else (k - 1)
+                )
+                fade_scales[k] = (1.0 - params.battery_fade_rate) ** age_k
+            else:
+                fade_scales[k] = 1.0
+        pv_deg_scales = {
+            k: ((1.0 - params.pv_degradation_rate) ** (k - 1) if cfg.enable_pv_degradation else 1.0)
+            for k in years
+        }
     else:
         a_factor = config.discount_factor(params.years, params.discount_rate)
-        years = [0]
-        weights = {0: a_factor * horizon_scale}
-        scales = {0: 1.0}
-    return years, weights, scales
+        years = [1]
+        raw_weights = {1: a_factor}
+        op_weights = {1: a_factor * horizon_scale}
+        phys_counts = {1: float(params.years)}
+        demand_scales = {1: 1.0}
+        grid_scales = {1: 1.0}
+        fade_scales = {1: 1.0}
+        pv_deg_scales = {1: 1.0}
+    return (
+        years,
+        raw_weights,
+        op_weights,
+        phys_counts,
+        demand_scales,
+        grid_scales,
+        fade_scales,
+        pv_deg_scales,
+    )
 
 
 _GUROBI_LICENSE_CACHE: Optional[bool] = None
@@ -229,6 +284,9 @@ def validate_solution(
     k_p: float,
     b_bess: int,
     g_max_vec: np.ndarray,
+    grid_scales: Dict[int, float],
+    fade_scales: Dict[int, float],
+    pv_deg_scales: Dict[int, float],
     pv_cf: np.ndarray,
     params: config.MicrogridParams,
     cfg: config.ModelConfig,
@@ -237,10 +295,11 @@ def validate_solution(
 ) -> Tuple[bool, Dict[str, Any]]:
     """
     Perform automated post-solve assertions checking every physical and design
-    constraint across all milestone years, scenarios, and hours.
+    constraint across all representative years, scenarios, and hours.
     """
     g = dispatch_df["grid_kw"].to_numpy()
-    p = dispatch_df["pv_used_kw"].to_numpy()
+    p = dispatch_df["pv_generated_kw"].to_numpy()
+    x = dispatch_df["pv_exported_kw"].to_numpy()
     qc = dispatch_df["bess_charge_kw"].to_numpy()
     qd = dispatch_df["bess_discharge_kw"].to_numpy()
     e = dispatch_df["bess_soc_kwh"].to_numpy()
@@ -248,19 +307,22 @@ def validate_solution(
     d_base = dispatch_df["demand_baseline_kw"].to_numpy()
     shed = dispatch_df["unserved_kw"].to_numpy()
 
-    # Check 1: Eq. (1) Hourly power balance residual
-    balance_res = np.max(np.abs((g + p + qd + shed - qc) - d_eff))
+    # Check 1: Constraint (1) / Stress Eq. (7) Hourly power balance residual
+    balance_res = np.max(np.abs((g + p + qd + shed - qc - x) - d_eff))
 
-    # Check 2: Eq. (2) Solar generation limit residual
+    # Check 2: Constraint (2) Solar generation limit with annual degradation (1 - omega)^(k-1)
     s_idx = dispatch_df["scenario"].to_numpy() - 1
     t_idx = dispatch_df["t"].to_numpy()
+    y_col = dispatch_df["milestone_year"].to_numpy()
     alpha_vec = pv_cf[t_idx, s_idx]
-    solar_viol = float(np.max(p - alpha_vec * k_pv))
+    pv_deg_vec = np.array([pv_deg_scales[int(y)] for y in y_col], dtype=float)
+    solar_viol = float(np.max(p - alpha_vec * pv_deg_vec * k_pv))
 
-    # Check 3: Eq. (3) Grid import capacity residual
-    grid_viol = float(np.max(g - g_max_vec[t_idx]))
+    # Check 3: Constraint (3) / Stress Eq. (5) Grid import capacity residual
+    grid_scale_vec = np.array([grid_scales[int(y)] for y in y_col], dtype=float)
+    grid_viol = float(np.max(g - g_max_vec[t_idx] * grid_scale_vec))
 
-    # Check 4: Eq. (4) Cyclic SOC continuity across every (year, scenario) block
+    # Check 4: Constraint (4) Cyclic SOC continuity across every (year, scenario) block
     soc_res_list: List[float] = []
     for (_, _), grp in dispatch_df.groupby(["milestone_year", "scenario"], sort=False):
         e_grp = grp["bess_soc_kwh"].to_numpy()
@@ -271,24 +333,32 @@ def validate_solution(
         soc_res_list.append(float(np.max(np.abs(e_grp - expected_e))))
     soc_res = max(soc_res_list) if soc_res_list else 0.0
 
-    # Check 5: Eq. (5) & Eq. (6) Energy and power capacity bounds
-    soc_cap_viol = float(np.max(e - k_e))
+    # Check 5: Constraints (5) & (6) Energy (with age a_k fade) and power capacity bounds
+    fade_vec = np.array([fade_scales[int(y)] for y in y_col], dtype=float)
+    soc_cap_viol = float(np.max(e - fade_vec * k_e))
     charge_cap_viol = float(np.max(qc - k_p))
     discharge_cap_viol = float(np.max(qd - k_p))
 
-    # Check 6: Eq. (7) Non-simultaneous charge/discharge (q^c * q^d == 0)
+    # Check 6: Constraint (7) Non-simultaneous charge/discharge (q^c * q^d == 0)
     simultaneous_prod = float(np.max(qc * qd))
 
-    # Check 7: Eq. (8) Stage-1 design bounds
+    # Check 7: Constraints (8) & (10) Stage-1 design bounds and 4-hour sizing ratio
+    ratio_viol = abs(k_e - params.bess_duration_hours * k_p) if cfg.enforce_bess_4h_ratio else 0.0
+    shed_viol = float(np.max(shed - d_eff)) if cfg.allow_load_shedding else float(np.max(shed))
     design_ok = (
         k_pv <= params.p_pv_max + tol
         and k_e <= params.e_max * b_bess + tol
         and k_p <= params.p_max * b_bess + tol
+        and ratio_viol <= tol
         and (not cfg.force_bess_installed or (b_bess == 1 and k_e >= cfg.min_bess_energy_kwh - tol))
         and (not cfg.force_zero_assets or (k_pv <= tol and k_e <= tol and k_p <= tol and b_bess == 0))
     )
 
-    # Check 8: Eq. (9) Daily demand conservation when flexibility is active
+    # Check 8: Constraint (9) Grid export limits (x <= p and x <= X^max)
+    export_pv_viol = float(np.max(x - p))
+    export_cap_viol = float(np.max(x - (params.x_max if cfg.enable_grid_export else 0.0)))
+
+    # Check 9: Constraints (11-12) Daily demand conservation & hourly flex bounds
     daily_flex_res = 0.0
     if cfg.enable_demand_flexibility:
         daily_sums = dispatch_df.groupby(["milestone_year", "scenario", "day_idx"])[
@@ -312,6 +382,10 @@ def validate_solution(
         "max_charge_power_violation_kw": charge_cap_viol,
         "max_discharge_power_violation_kw": discharge_cap_viol,
         "max_simultaneous_charge_discharge_kw2": simultaneous_prod,
+        "max_export_vs_pv_violation_kw": export_pv_viol,
+        "max_export_cap_violation_kw": export_cap_viol,
+        "max_unserved_bound_violation_kw": shed_viol,
+        "max_bess_4h_ratio_residual_kwh": float(ratio_viol),
         "max_daily_flex_conservation_residual_kwh": daily_flex_res,
         "max_hourly_flex_bound_violation_kw": flex_bound_viol,
         "design_bounds_ok": bool(design_ok),
@@ -326,6 +400,9 @@ def validate_solution(
         and charge_cap_viol <= tol
         and discharge_cap_viol <= tol
         and simultaneous_prod <= tol
+        and export_pv_viol <= tol
+        and export_cap_viol <= tol
+        and shed_viol <= tol
         and daily_flex_res <= tol * 24.0
         and flex_bound_viol <= tol
         and design_ok
@@ -342,6 +419,7 @@ def solve_microgrid(
     params: Optional[config.MicrogridParams] = None,
     cfg: Optional[config.ModelConfig] = None,
     strict_validation: bool = True,
+    keep_dispatch_df: bool = True,
 ) -> MicrogridSolution:
     """
     Build and solve the parameterized two-stage stochastic microgrid MILP.
@@ -366,17 +444,29 @@ def solve_microgrid(
 
     n_hours = len(data.demand_kw)
     scenarios = sorted(params.scenario_probs.keys())
-    milestone_years, year_weights, demand_scales = _get_milestone_schedule(params, cfg, n_hours)
-    a_total = sum(year_weights.values())
+    (
+        milestone_years,
+        raw_weights,
+        year_weights,
+        phys_counts,
+        demand_scales,
+        grid_scales,
+        fade_scales,
+        pv_deg_scales,
+    ) = _get_milestone_schedule(params, cfg, n_hours)
+    a_annuity = sum(raw_weights.values())
+    horizon_scale = float(config.HOURS_PER_YEAR) / float(n_hours)
     day_indices = data.calendar["day_idx"].to_numpy(dtype=int)
     grid_price_vec = get_grid_price_vector(data, cfg.tariff_mode, cfg.price_multiplier)
 
-    # Precompute hourly grid import upper bound vector G^{max}_t
+    # Precompute base-year hourly grid import upper bound vector G^{max}_t
+    # Stress-Test Eq. (5): g <= (1 - rho)*G^{max}*(1+gamma)^(k-1) for t in T^{out}
     g_max_vec = np.full(n_hours, params.g_max * cfg.grid_capacity_scale, dtype=float)
     if cfg.outage_hours:
+        loss_mult = max(0.0, 1.0 - float(cfg.disruption_loss_frac))
         for h_idx in cfg.outage_hours:
             if 0 <= h_idx < n_hours:
-                g_max_vec[h_idx] = 0.0
+                g_max_vec[h_idx] *= loss_mult
 
     prob = pulp.LpProblem(f"UW_Microgrid_{cfg.objective}", pulp.LpMinimize)
 
@@ -390,30 +480,47 @@ def solve_microgrid(
     g_peak = pulp.LpVariable("G_peak", lowBound=0.0)
 
     # -----------------------------------------------------------------------
-    # Eq. (8a-8e): Stage-1 Design Capacity Bounds & Test Overrides
+    # Constraints (8) & (10): Stage-1 Design Bounds, 4-hr Ratio & Test Overrides
     # -----------------------------------------------------------------------
-    # Eq. (8a): K^{PV} <= P^{PV,max} (enforced via variable upper bound)
-    # Eq. (8b): K^E <= E^{max} * b
-    prob += k_e <= params.e_max * b_bess, "Eq8b_BESS_Energy_Binary_Link"
-    # Eq. (8c): K^P <= P^{max} * b
-    prob += k_p <= params.p_max * b_bess, "Eq8c_BESS_Power_Binary_Link"
+    # Constraint (8a): K^{PV} <= P^{PV,max} (enforced via variable upper bound)
+    # Constraint (8b): K^E <= E^{max} * b
+    prob += k_e <= params.e_max * b_bess, "C8b_BESS_Energy_Binary_Link"
+    # Constraint (8c): K^P <= P^{max} * b
+    prob += k_p <= params.p_max * b_bess, "C8c_BESS_Power_Binary_Link"
+    # Constraint (10): K^E = 4 * K^P (4-hour LFP battery sizing)
+    if cfg.enforce_bess_4h_ratio:
+        prob += k_e == params.bess_duration_hours * k_p, "C10_BESS_4Hour_Ratio"
 
     if cfg.force_bess_installed:
-        # Eq. (8d): Non-zero BESS test (force installation b = 1 and K^E >= K^{E,min})
-        prob += b_bess == 1, "Eq8d_Force_BESS_Installed"
+        # Override: Non-zero BESS test (force installation b = 1 and K^E >= K^{E,min})
+        prob += b_bess == 1, "Override_Force_BESS_Installed"
         if cfg.min_bess_energy_kwh > 0.0:
-            prob += k_e >= cfg.min_bess_energy_kwh, "Eq8d_Force_BESS_Min_Energy"
+            prob += k_e >= cfg.min_bess_energy_kwh, "Override_Force_BESS_Min_Energy"
 
     if cfg.force_zero_assets:
-        # Eq. (8e): Existing UW baseline system (no PV, no BESS)
-        prob += k_pv == 0.0, "Eq8e_Baseline_Zero_PV"
-        prob += b_bess == 0, "Eq8e_Baseline_Zero_BESS"
+        # Override: Existing UW baseline system (no PV, no BESS)
+        prob += k_pv == 0.0, "Override_Baseline_Zero_PV"
+        prob += b_bess == 0, "Override_Baseline_Zero_BESS"
+
+    if cfg.fixed_k_pv_kw is not None:
+        # Stress-Test Fixed Design: hold optimized K^{PV} fixed
+        prob += k_pv == float(cfg.fixed_k_pv_kw), "Stress_Fixed_K_PV"
+
+    if cfg.fixed_k_p_kw is not None:
+        # Stress-Test Fixed Design: hold optimized K^P (and K^E via C10) fixed
+        fixed_kp = float(cfg.fixed_k_p_kw)
+        prob += k_p == fixed_kp, "Stress_Fixed_K_P"
+        if fixed_kp <= 1e-6:
+            prob += b_bess == 0, "Stress_Fixed_BESS_Off"
+        else:
+            prob += b_bess == 1, "Stress_Fixed_BESS_On"
 
     # -----------------------------------------------------------------------
-    # Stage-2 Operational Decision Variables & Constraints (per y, s, t)
+    # Stage-2 Operational Decision Variables & Constraints (per k, s, t)
     # -----------------------------------------------------------------------
     g_vars: Dict[Tuple[int, int, int], pulp.LpVariable] = {}
     p_vars: Dict[Tuple[int, int, int], pulp.LpVariable] = {}
+    x_vars: Dict[Tuple[int, int, int], pulp.LpVariable] = {}
     qc_vars: Dict[Tuple[int, int, int], pulp.LpVariable] = {}
     qd_vars: Dict[Tuple[int, int, int], pulp.LpVariable] = {}
     e_vars: Dict[Tuple[int, int, int], pulp.LpVariable] = {}
@@ -425,7 +532,7 @@ def solve_microgrid(
     eta_c = params.eta_c
     inv_eta_d = 1.0 / params.eta_d
 
-    # Group hour indices by day_idx for Eq. (9b) daily demand conservation
+    # Group hour indices by day_idx for Constraint (12) daily energy conservation
     days_map: Dict[int, List[int]] = {}
     if cfg.enable_demand_flexibility:
         for t in range(n_hours):
@@ -433,25 +540,38 @@ def solve_microgrid(
 
     for y in milestone_years:
         d_y = data.demand_kw * demand_scales[y]
+        g_scale_y = grid_scales[y]
+        fade_y = fade_scales[y]
+        pv_deg_y = pv_deg_scales[y]
         for s in scenarios:
             alpha_s = data.pv_cf[:, s - 1]
             # Pre-create Stage-2 variable blocks for (y, s)
             for t in range(n_hours):
                 tag = f"y{y}_s{s}_t{t}"
-                g_vars[(y, s, t)] = pulp.LpVariable(f"g_{tag}", lowBound=0.0, upBound=float(g_max_vec[t]))
+                # Constraint (3) & Stress Eq. (5): Grid import upper bound
+                g_vars[(y, s, t)] = pulp.LpVariable(
+                    f"g_{tag}", lowBound=0.0, upBound=float(g_max_vec[t] * g_scale_y)
+                )
                 p_vars[(y, s, t)] = pulp.LpVariable(f"p_{tag}", lowBound=0.0)
+                if cfg.enable_grid_export:
+                    # Constraint (9b): Solar export limit x_{t,s,k} <= X^{max}
+                    x_vars[(y, s, t)] = pulp.LpVariable(f"x_{tag}", lowBound=0.0, upBound=params.x_max)
                 qc_vars[(y, s, t)] = pulp.LpVariable(f"qc_{tag}", lowBound=0.0, upBound=params.p_max)
                 qd_vars[(y, s, t)] = pulp.LpVariable(f"qd_{tag}", lowBound=0.0, upBound=params.p_max)
-                e_vars[(y, s, t)] = pulp.LpVariable(f"e_{tag}", lowBound=0.0, upBound=params.e_max)
+                e_vars[(y, s, t)] = pulp.LpVariable(f"e_{tag}", lowBound=0.0, upBound=params.e_max * fade_y)
                 if cfg.use_binary_bess_dispatch:
                     u_vars[(y, s, t)] = pulp.LpVariable(f"u_{tag}", cat=pulp.LpBinary)
                 if cfg.enable_demand_flexibility:
                     d_lo = (1.0 - params.demand_flex_frac) * float(d_y[t])
                     d_hi = (1.0 + params.demand_flex_frac) * float(d_y[t])
-                    # Eq. (9a): Flexible hourly demand deviation bounds
+                    # Constraint (11): Flexible hourly demand deviation bounds +/-lambda
                     dflex_vars[(y, s, t)] = pulp.LpVariable(f"dflex_{tag}", lowBound=d_lo, upBound=d_hi)
                 if cfg.allow_load_shedding:
-                    shed_vars[(y, s, t)] = pulp.LpVariable(f"shed_{tag}", lowBound=0.0)
+                    shed_vars[(y, s, t)] = pulp.LpVariable(
+                        f"shed_{tag}",
+                        lowBound=0.0,
+                        upBound=None if cfg.enable_demand_flexibility else float(d_y[t]),
+                    )
 
             for t in range(n_hours):
                 key = (y, s, t)
@@ -462,64 +582,73 @@ def solve_microgrid(
                 e_t = e_vars[key]
                 e_prev = e_vars[(y, s, (t - 1) % n_hours)]  # Cyclic wrap t=0 <- t=T-1
 
-                # Eq. (1): Hourly Power Balance (g + p + q^d - q^c [+ shed] = D)
+                # Constraint (1) / Stress Eq. (7): Hourly Power Balance
                 rhs_demand = dflex_vars[key] if cfg.enable_demand_flexibility else float(d_y[t])
                 lhs_supply = g_t + p_t + qd_t - qc_t
+                if cfg.enable_grid_export:
+                    lhs_supply = lhs_supply - x_vars[key]
                 if cfg.allow_load_shedding:
                     lhs_supply = lhs_supply + shed_vars[key]
-                prob += lhs_supply == rhs_demand, f"Eq1_PowerBalance_y{y}_s{s}_t{t}"
+                    if cfg.enable_demand_flexibility:
+                        # Stress Eq. (6): 0 <= v_{t,s,k} <= D'_{t,s,k}
+                        prob += shed_vars[key] <= dflex_vars[key], f"StressEq6_UnservedBound_y{y}_s{s}_t{t}"
+                prob += lhs_supply == rhs_demand, f"C1_PowerBalance_y{y}_s{s}_t{t}"
 
-                # Eq. (2): Solar Generation Limit (p_{y,s,t} <= alpha_{t,s} * K^{PV})
-                prob += p_t <= float(alpha_s[t]) * k_pv, f"Eq2_SolarLimit_y{y}_s{s}_t{t}"
+                # Constraint (2): Solar Generation Limit p_{t,s,k} <= alpha_{t,s} * K^{PV} * (1-omega)^(k-1)
+                prob += p_t <= float(alpha_s[t]) * pv_deg_y * k_pv, f"C2_SolarLimit_y{y}_s{s}_t{t}"
 
-                # Eq. (3): Grid Capacity Limit (enforced via variable upper bound g_{y,s,t} <= G^{max}_t)
+                # Constraint (9a): Grid Export Solar Bound (x_{t,s,k} <= p_{t,s,k})
+                if cfg.enable_grid_export:
+                    prob += x_vars[key] <= p_t, f"C9a_ExportSolarLimit_y{y}_s{s}_t{t}"
 
-                # Eq. (4): Cyclic BESS State-of-Charge Dynamics
+                # Constraint (4): Cyclic BESS State-of-Charge Dynamics (e_{0,s,k} = e_{8760,s,k})
                 prob += (
                     e_t == e_prev + eta_c * qc_t * dt_hr - inv_eta_d * qd_t * dt_hr,
-                    f"Eq4_SOC_y{y}_s{s}_t{t}",
+                    f"C4_SOC_y{y}_s{s}_t{t}",
                 )
 
-                # Eq. (5): BESS Energy Capacity Limit (e_{y,s,t} <= K^E)
-                prob += e_t <= k_e, f"Eq5_EnergyCap_y{y}_s{s}_t{t}"
+                # Constraint (5): BESS Energy Capacity Limit with age a_k fade (e <= (1-delta)^{a_k} * K^E)
+                prob += e_t <= fade_y * k_e, f"C5_EnergyCap_y{y}_s{s}_t{t}"
 
-                # Eq. (6a): BESS Charging Power Capacity Limit (q^c_{y,s,t} <= K^P)
-                prob += qc_t <= k_p, f"Eq6a_ChargeCap_y{y}_s{s}_t{t}"
+                # Constraint (6a-6b): BESS Charging & Discharging Power Capacity Limits
+                prob += qc_t <= k_p, f"C6a_ChargeCap_y{y}_s{s}_t{t}"
+                prob += qd_t <= k_p, f"C6b_DischargeCap_y{y}_s{s}_t{t}"
 
-                # Eq. (6b): BESS Discharging Power Capacity Limit (q^d_{y,s,t} <= K^P)
-                prob += qd_t <= k_p, f"Eq6b_DischargeCap_y{y}_s{s}_t{t}"
-
-                # Eq. (7a-7b): Non-Simultaneous Charge/Discharge (active when binary u_{y,s,t} enabled)
+                # Constraint (7a-7b): Non-Simultaneous Charge/Discharge (binary u_{t,s,k})
                 if cfg.use_binary_bess_dispatch:
                     u_t = u_vars[key]
-                    # Eq. (7a): q^c_{y,s,t} <= P^{max} * u_{y,s,t}
-                    prob += qc_t <= params.p_max * u_t, f"Eq7a_NoSimulCharge_y{y}_s{s}_t{t}"
-                    # Eq. (7b): q^d_{y,s,t} <= P^{max} * (1 - u_{y,s,t})
-                    prob += qd_t <= params.p_max * (1.0 - u_t), f"Eq7b_NoSimulDischarge_y{y}_s{s}_t{t}"
+                    prob += qc_t <= params.p_max * u_t, f"C7a_NoSimulCharge_y{y}_s{s}_t{t}"
+                    prob += qd_t <= params.p_max * (1.0 - u_t), f"C7b_NoSimulDischarge_y{y}_s{s}_t{t}"
 
-                # Eq. (10): Peak Grid Import Epigraph (g_{y,s,t} <= G_peak)
+                # Epigraph Eq. (13): Peak Grid Import (g_{t,s,k} <= G_peak)
                 if cfg.objective == "min_peak_grid":
-                    prob += g_t <= g_peak, f"Eq10_PeakGrid_y{y}_s{s}_t{t}"
+                    prob += g_t <= g_peak, f"C13_PeakGrid_y{y}_s{s}_t{t}"
 
-            # Eq. (9b): Daily Demand Energy Conservation (sum_{t in day} d^{flex} == sum_{t in day} D)
+            # Constraint (12): Daily Demand Energy Conservation (sum_{t in day} D' == sum_{t in day} D)
             if cfg.enable_demand_flexibility:
                 for d_idx, t_list in days_map.items():
                     day_target = float(np.sum(d_y[t_list]))
                     prob += (
                         pulp.lpSum(dflex_vars[(y, s, t)] for t in t_list) == day_target,
-                        f"Eq9b_DailyDemandCons_y{y}_s{s}_d{d_idx}",
+                        f"C12_DailyDemandCons_y{y}_s{s}_d{d_idx}",
                     )
 
     # -----------------------------------------------------------------------
-    # Eq. (0a-0d): Objective Function Construction
+    # Objective Equation (2) & Alternative Objectives
     # -----------------------------------------------------------------------
+    rep_disc = (
+        (1.0 + params.discount_rate) ** (-(params.battery_replacement_year - 1))
+        if (cfg.enable_battery_replacement and params.years >= params.battery_replacement_year)
+        else 0.0
+    )
     capex_expr = (
         params.c_pv * k_pv
         + params.c_e * k_e
-        + params.c_p * k_p
+        + (params.c_p + params.c_r * rep_disc) * k_p
         + params.f_b * b_bess
     )
-    om_expr = a_total * (params.pv_om_annual * k_pv + params.bess_om_annual * k_p)
+    # Equation (2) O&M term: sum_k w_k * (m^{PV} * K^{PV} + m^P * K^P)
+    om_expr = a_annuity * (params.pv_om_annual * k_pv + params.bess_om_annual * k_p)
 
     carbon_price_per_kwh = (
         (params.carbon_price_per_tonne / 1000.0) * params.grid_co2_kg_per_kwh
@@ -531,14 +660,17 @@ def solve_microgrid(
     opex_deg_terms = []
     carbon_cost_terms = []
     shed_cost_terms = []
+    shed_energy_terms = []
     grid_energy_terms = []
     co2_kg_terms = []
 
     for y in milestone_years:
         w_y = year_weights[y]
+        phys_y = phys_counts[y] * horizon_scale
         for s in scenarios:
             pi_s = params.scenario_probs[s]
             weight_ys = w_y * pi_s * dt_hr
+            phys_weight_ys = phys_y * pi_s * dt_hr
             for t in range(n_hours):
                 key = (y, s, t)
                 g_t = g_vars[key]
@@ -546,13 +678,16 @@ def solve_microgrid(
                 c_g = float(grid_price_vec[t])
 
                 opex_grid_terms.append(weight_ys * c_g * g_t)
-                opex_deg_terms.append(weight_ys * params.c_deg * qd_t)
-                grid_energy_terms.append(weight_ys * g_t)
-                co2_kg_terms.append(weight_ys * params.grid_co2_kg_per_kwh * g_t)
+                if params.c_deg > 0.0:
+                    opex_deg_terms.append(weight_ys * params.c_deg * qd_t)
+                grid_energy_terms.append(phys_weight_ys * g_t)
+                # Equation (3) & (4): Physical CO2e emissions (undiscounted, weighted by |Y_k|)
+                co2_kg_terms.append(phys_weight_ys * params.grid_co2_kg_per_kwh * g_t)
                 if carbon_price_per_kwh > 0.0:
                     carbon_cost_terms.append(weight_ys * carbon_price_per_kwh * g_t)
                 if cfg.allow_load_shedding:
                     shed_cost_terms.append(weight_ys * cfg.voll_per_kwh * shed_vars[key])
+                    shed_energy_terms.append(phys_weight_ys * shed_vars[key])
 
     total_cost_expr = (
         capex_expr
@@ -564,17 +699,20 @@ def solve_microgrid(
     )
 
     if cfg.objective == "min_cost":
-        # Eq. (0a): Minimize total discounted system cost (CAPEX + OPEX [+ Carbon])
-        prob += total_cost_expr, "Eq0a_MinTotalCost"
+        # Objective Eq. (2): Minimize total 30-yr discounted system cost
+        prob += total_cost_expr, "ObjEq2_MinTotalCost"
     elif cfg.objective == "min_grid_energy":
-        # Eq. (0b): Minimize discounted expected Ontario grid electricity drawn (kWh)
-        prob += pulp.lpSum(grid_energy_terms) + pulp.lpSum(shed_cost_terms) * 1e6, "Eq0b_MinGridEnergy"
+        # Alt Obj: Minimize 30-yr expected Ontario grid electricity drawn (kWh)
+        prob += pulp.lpSum(grid_energy_terms) + pulp.lpSum(shed_energy_terms) * 1e6, "AltObj_MinGridEnergy"
     elif cfg.objective == "min_peak_grid":
-        # Eq. (0c): Minimize peak power drawn from Ontario grid (kW)
-        prob += g_peak + pulp.lpSum(shed_cost_terms) * 1e6, "Eq0c_MinPeakGrid"
+        # Alt Obj: Minimize peak power drawn from Ontario grid (kW)
+        prob += g_peak + pulp.lpSum(shed_energy_terms) * 1e6, "AltObj_MinPeakGrid"
     elif cfg.objective == "min_carbon":
-        # Eq. (0d): Minimize discounted expected grid CO2e emissions (kg)
-        prob += pulp.lpSum(co2_kg_terms) + pulp.lpSum(shed_cost_terms) * 1e6, "Eq0d_MinCarbon"
+        # Alt Obj (Eq. 4): Minimize physical 30-yr grid CO2e emissions (kg)
+        prob += pulp.lpSum(co2_kg_terms) + pulp.lpSum(shed_energy_terms) * 1e6, "AltObj_MinCarbon"
+    elif cfg.objective == "min_unserved":
+        # Stress-Test Eq. (8): Minimize unserved energy (plus infinitesimal grid cost tie-breaker)
+        prob += pulp.lpSum(shed_energy_terms) + 1e-8 * pulp.lpSum(opex_grid_terms), "StressEq8_MinUnserved"
 
     t_build_end = time.perf_counter()
 
@@ -588,11 +726,13 @@ def solve_microgrid(
 
     status_str = pulp.LpStatus.get(prob.status, str(prob.status))
     mip_gap = _extract_mip_gap(prob, solver_used)
+    first_g_key = (milestone_years[0], scenarios[0], 0)
+    has_primal = (pulp.value(k_pv) is not None) and (pulp.value(g_vars[first_g_key]) is not None)
 
-    if status_str not in ("Optimal", "Not Solved"):
-        # Return gracefully on Infeasible/Unbounded without crashing downstream scripts
+    if status_str not in ("Optimal", "Not Solved") or not has_primal:
+        err_status = "TimeLimit_NoIncumbent" if status_str == "Not Solved" else status_str
         return MicrogridSolution(
-            status=status_str,
+            status=err_status,
             solver_used=solver_used,
             solve_time_sec=t_solve_end - t_solve_start,
             build_time_sec=t_build_end - t_build_start,
@@ -607,6 +747,7 @@ def solve_microgrid(
             capex_total_cad=float("nan"),
             capex_pv_cad=float("nan"),
             capex_bess_cad=float("nan"),
+            capex_bess_replacement_cad=float("nan"),
             opex_grid_discounted_cad=float("nan"),
             opex_deg_discounted_cad=float("nan"),
             opex_om_discounted_cad=float("nan"),
@@ -616,6 +757,7 @@ def solve_microgrid(
             expected_annual_demand_mwh=float("nan"),
             expected_annual_grid_mwh=float("nan"),
             expected_annual_pv_used_mwh=float("nan"),
+            expected_annual_pv_exported_mwh=float("nan"),
             expected_annual_pv_curtailed_mwh=float("nan"),
             expected_annual_bess_discharge_mwh=float("nan"),
             expected_annual_unserved_mwh=float("nan"),
@@ -640,40 +782,44 @@ def solve_microgrid(
     opex_deg_disc = 0.0
     carbon_cost_disc = 0.0
     shed_cost_disc = 0.0
-    lifetime_grid_kwh = 0.0
 
-    # Weighted annual averages (normalized by sum(year_weights) = A_scaled)
+    # Physical average annual energy & Eq. (4) undiscounted emissions across |Y_k|
+    total_phys_years = sum(phys_counts.values())
     ann_demand_kwh = 0.0
     ann_grid_kwh = 0.0
     ann_pv_used_kwh = 0.0
+    ann_pv_exported_kwh = 0.0
     ann_pv_avail_kwh = 0.0
     ann_bess_dis_kwh = 0.0
     ann_shed_kwh = 0.0
+    lifetime_co2_kg = 0.0
     peak_grid_observed = 0.0
-
-    horizon_scale = float(config.HOURS_PER_YEAR) / float(n_hours)
 
     for y in milestone_years:
         w_y = year_weights[y]
-        w_y_norm = w_y / a_total
+        phys_frac_y = phys_counts[y] / total_phys_years
         d_y = data.demand_kw * demand_scales[y]
+        pv_deg_y = pv_deg_scales[y]
         for s in scenarios:
             pi_s = params.scenario_probs[s]
             alpha_s = data.pv_cf[:, s - 1]
             disc_w = w_y * pi_s * dt_hr
-            ann_w = w_y_norm * pi_s * dt_hr * horizon_scale
+            ann_w = phys_frac_y * pi_s * dt_hr * horizon_scale
+            life_w = phys_counts[y] * pi_s * dt_hr * horizon_scale
 
             for t in range(n_hours):
                 key = (y, s, t)
                 g_val = float(pulp.value(g_vars[key]) or 0.0)
                 p_val = float(pulp.value(p_vars[key]) or 0.0)
+                x_val = float(pulp.value(x_vars[key]) or 0.0) if cfg.enable_grid_export else 0.0
                 qc_val = float(pulp.value(qc_vars[key]) or 0.0)
                 qd_val = float(pulp.value(qd_vars[key]) or 0.0)
                 e_val = float(pulp.value(e_vars[key]) or 0.0)
                 d_base_val = float(d_y[t])
                 d_eff_val = float(pulp.value(dflex_vars[key]) or 0.0) if cfg.enable_demand_flexibility else d_base_val
                 shed_val = float(pulp.value(shed_vars[key]) or 0.0) if cfg.allow_load_shedding else 0.0
-                pv_avail_val = float(alpha_s[t]) * k_pv_val
+                pv_avail_val = float(alpha_s[t]) * pv_deg_y * k_pv_val
+                pv_on_campus_val = max(0.0, p_val - x_val)
 
                 peak_grid_observed = max(peak_grid_observed, g_val)
 
@@ -682,14 +828,15 @@ def solve_microgrid(
                 opex_deg_disc += disc_w * params.c_deg * qd_val
                 carbon_cost_disc += disc_w * carbon_price_per_kwh * g_val
                 shed_cost_disc += disc_w * (cfg.voll_per_kwh * shed_val if cfg.allow_load_shedding else 0.0)
-                lifetime_grid_kwh += disc_w * g_val
 
                 ann_demand_kwh += ann_w * d_eff_val
                 ann_grid_kwh += ann_w * g_val
-                ann_pv_used_kwh += ann_w * p_val
+                ann_pv_used_kwh += ann_w * pv_on_campus_val
+                ann_pv_exported_kwh += ann_w * x_val
                 ann_pv_avail_kwh += ann_w * pv_avail_val
                 ann_bess_dis_kwh += ann_w * qd_val
                 ann_shed_kwh += ann_w * shed_val
+                lifetime_co2_kg += life_w * params.grid_co2_kg_per_kwh * g_val
 
                 rows.append(
                     {
@@ -701,7 +848,9 @@ def solve_microgrid(
                         "demand_baseline_kw": d_base_val,
                         "demand_effective_kw": d_eff_val,
                         "pv_avail_kw": pv_avail_val,
-                        "pv_used_kw": p_val,
+                        "pv_generated_kw": p_val,
+                        "pv_used_kw": pv_on_campus_val,
+                        "pv_exported_kw": x_val,
                         "pv_curtailed_kw": max(0.0, pv_avail_val - p_val),
                         "grid_kw": g_val,
                         "bess_charge_kw": qc_val,
@@ -714,17 +863,18 @@ def solve_microgrid(
     dispatch_df = pd.DataFrame(rows)
 
     capex_pv = params.c_pv * k_pv_val
-    capex_bess = params.c_e * k_e_val + params.c_p * k_p_val + params.f_b * b_val
+    capex_bess_install = params.c_e * k_e_val + params.c_p * k_p_val + params.f_b * b_val
+    capex_bess_rep = params.c_r * rep_disc * k_p_val
+    capex_bess = capex_bess_install + capex_bess_rep
     capex_total = capex_pv + capex_bess
-    om_disc = a_total * (params.pv_om_annual * k_pv_val + params.bess_om_annual * k_p_val)
+    om_disc = a_annuity * (params.pv_om_annual * k_pv_val + params.bess_om_annual * k_p_val)
     total_cost_cad = capex_total + om_disc + opex_grid_disc + opex_deg_disc + carbon_cost_disc + shed_cost_disc
 
     g_peak_val = float(pulp.value(g_peak) or 0.0) if cfg.objective == "min_peak_grid" else peak_grid_observed
 
-    # Annual & 30-year undiscounted/discounted emissions (note: report actual undiscounted
-    # annual CO2e and 30-year CO2e cleanly)
-    ann_co2_tonnes = (ann_grid_kwh * params.grid_co2_kg_per_kwh) / 1000.0
-    lifetime_co2_tonnes = ann_co2_tonnes * params.years
+    # Annual & 30-year emissions (Eq. 3 & 4: physical emissions are undiscounted)
+    lifetime_co2_tonnes = lifetime_co2_kg / 1000.0
+    ann_co2_tonnes = lifetime_co2_tonnes / total_phys_years
 
     validation_ok, validation_details = validate_solution(
         dispatch_df=dispatch_df,
@@ -733,11 +883,26 @@ def solve_microgrid(
         k_p=k_p_val,
         b_bess=b_val,
         g_max_vec=g_max_vec,
+        grid_scales=grid_scales,
+        fade_scales=fade_scales,
+        pv_deg_scales=pv_deg_scales,
         pv_cf=data.pv_cf,
         params=params,
         cfg=cfg,
         strict=strict_validation,
     )
+
+    obj_val = float(pulp.value(prob.objective) or 0.0)
+
+    # Explicitly release PuLP & HiGHS/Gurobi solver memory between sequential runs
+    try:
+        prob.solverModel = None
+        del prob, g_vars, p_vars, x_vars, qc_vars, qd_vars, e_vars, u_vars, dflex_vars, shed_vars
+    except Exception:
+        pass
+    if not keep_dispatch_df:
+        dispatch_df = None
+    gc.collect()
 
     return MicrogridSolution(
         status=status_str,
@@ -746,7 +911,7 @@ def solve_microgrid(
         build_time_sec=t_build_end - t_build_start,
         mip_gap=mip_gap,
         objective_name=cfg.objective,
-        objective_value=float(pulp.value(prob.objective) or 0.0),
+        objective_value=obj_val,
         k_pv_kw=k_pv_val,
         k_e_kwh=k_e_val,
         k_p_kw=k_p_val,
@@ -755,6 +920,7 @@ def solve_microgrid(
         capex_total_cad=capex_total,
         capex_pv_cad=capex_pv,
         capex_bess_cad=capex_bess,
+        capex_bess_replacement_cad=capex_bess_rep,
         opex_grid_discounted_cad=opex_grid_disc,
         opex_deg_discounted_cad=opex_deg_disc,
         opex_om_discounted_cad=om_disc,
@@ -764,7 +930,8 @@ def solve_microgrid(
         expected_annual_demand_mwh=ann_demand_kwh / 1000.0,
         expected_annual_grid_mwh=ann_grid_kwh / 1000.0,
         expected_annual_pv_used_mwh=ann_pv_used_kwh / 1000.0,
-        expected_annual_pv_curtailed_mwh=max(0.0, ann_pv_avail_kwh - ann_pv_used_kwh) / 1000.0,
+        expected_annual_pv_exported_mwh=ann_pv_exported_kwh / 1000.0,
+        expected_annual_pv_curtailed_mwh=max(0.0, ann_pv_avail_kwh - ann_pv_used_kwh - ann_pv_exported_kwh) / 1000.0,
         expected_annual_bess_discharge_mwh=ann_bess_dis_kwh / 1000.0,
         expected_annual_unserved_mwh=ann_shed_kwh / 1000.0,
         expected_annual_co2_tonnes=ann_co2_tonnes,
@@ -782,11 +949,15 @@ def _slice_data(data: MicrogridData, n_hours: int) -> MicrogridData:
         demand_kw=data.demand_kw[:n_hours],
         pv_cf=data.pv_cf[:n_hours, :],
         tou_price=data.tou_price[:n_hours],
+        lmp_price=data.lmp_price[:n_hours],
         hoep_avg_price=data.hoep_avg_price[:n_hours],
         hoep_latest_price=data.hoep_latest_price[:n_hours],
         tou_tier=data.tou_tier[:n_hours],
         calendar=data.calendar.iloc[:n_hours].reset_index(drop=True),
+        hourly_lmp_df=data.hourly_lmp_df,
         monthly_hoep_df=data.monthly_hoep_df,
+        audit_pv_max_kw=data.audit_pv_max_kw,
+        panel_spec=data.panel_spec,
     )
 
 

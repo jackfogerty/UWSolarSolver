@@ -17,7 +17,7 @@ from dataclasses import dataclass
 import datetime as dt
 from pathlib import Path
 import sys
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -50,12 +50,16 @@ class MicrogridData:
 
     demand_kw: np.ndarray        # Shape: (8760,)
     pv_cf: np.ndarray            # Shape: (8760, 3), columns correspond to scenarios 1, 2, 3
-    tou_price: np.ndarray        # Shape: (8760,), $/kWh (Ontario OEB TOU)
+    tou_price: np.ndarray        # Shape: (8760,), $/kWh (Ontario OEB TOU + WMS)
+    lmp_price: np.ndarray        # Shape: (8760,), $/kWh (Hourly Energy Costs LMP)
     hoep_avg_price: np.ndarray   # Shape: (8760,), $/kWh (IESO 2020-2025 monthly avg HOEP)
     hoep_latest_price: np.ndarray  # Shape: (8760,), $/kWh (IESO 2024-2025 latest monthly HOEP)
     tou_tier: List[str]          # Length: 8760 ('off_peak', 'mid_peak', 'on_peak')
     calendar: pd.DataFrame       # Columns: t, day_idx, date, month, day, hour, is_weekend_or_holiday
-    monthly_hoep_df: Optional[pd.DataFrame] = None  # Historical 2020-2025 HOEP (cents/kWh)
+    hourly_lmp_df: Optional[pd.DataFrame] = None    # 24-hr Locational Marginal Price ($/MWh)
+    monthly_hoep_df: Optional[pd.DataFrame] = None  # Optional historical HOEP (cents/kWh)
+    audit_pv_max_kw: float = config.P_PV_MAX_KW     # From 'Available working space'/'Hourly Energy Output'
+    panel_spec: Optional[Dict[str, Any]] = None     # Selected solar panel spec from workbook
 
     def summary_dict(self) -> Dict[str, float]:
         """Return summary statistics for verification against MS 2 benchmarks."""
@@ -72,8 +76,10 @@ class MicrogridData:
             "pv_s2_max_pct": float(np.max(self.pv_cf[:, 1]) * 100.0),
             "pv_s3_max_pct": float(np.max(self.pv_cf[:, 2]) * 100.0),
             "tou_mean_cad_per_kwh": float(np.mean(self.tou_price)),
+            "lmp_mean_cad_per_kwh": float(np.mean(self.lmp_price)),
             "hoep_avg_mean_cad_per_kwh": float(np.mean(self.hoep_avg_price)),
             "hoep_latest_mean_cad_per_kwh": float(np.mean(self.hoep_latest_price)),
+            "audit_pv_max_kw": float(self.audit_pv_max_kw),
         }
 
 
@@ -85,12 +91,16 @@ def get_grid_price_vector(
     """Return active 8,760-hour grid electricity tariff ($/kWh) for `tariff_mode`."""
     if tariff_mode == "tou":
         base = data.tou_price
+    elif tariff_mode == "lmp":
+        base = data.lmp_price
     elif tariff_mode == "hoep_avg":
         base = data.hoep_avg_price
     elif tariff_mode == "hoep_latest":
         base = data.hoep_latest_price
     else:
-        raise ValueError(f"Unknown tariff_mode {tariff_mode!r}; expected 'tou', 'hoep_avg', or 'hoep_latest'.")
+        raise ValueError(
+            f"Unknown tariff_mode {tariff_mode!r}; expected 'tou', 'lmp', 'hoep_avg', or 'hoep_latest'."
+        )
     return base * float(price_multiplier)
 
 
@@ -175,39 +185,88 @@ def _assign_tou_tier(date_val: dt.date, month: int, hour: int) -> str:
     return "on_peak" if is_summer else "mid_peak"
 
 
-def _load_monthly_hoep(charts_path: Path) -> Tuple[pd.DataFrame, Dict[int, float], Dict[int, float]]:
+def _load_charts_workbook_extras(
+    charts_path: Path,
+) -> Tuple[
+    Optional[pd.DataFrame],
+    Optional[Dict[int, float]],
+    Optional[pd.DataFrame],
+    Optional[Dict[int, float]],
+    Optional[Dict[int, float]],
+    float,
+    Optional[Dict[str, Any]],
+]:
     """
-    Parse the 'Monthly KWH Prices' sheet from `Solar data + charts.xlsx` containing
-    IESO Average Weighted Hourly Ontario Energy Price (HOEP, cents/kWh) for 2020-2025.
-
-    Returns:
-        - df_hoep: clean table (Year x Jan..Dec in cents/kWh)
-        - avg_cad_by_month: {1..12: $/kWh} multi-year monthly average (2020-2025)
-        - latest_cad_by_month: {1..12: $/kWh} most recent available year per month
+    Parse updated sheets in `data/Solar data + charts.xlsx`:
+      - 'Hourly Energy Costs': 24-hr Locational Marginal Price ($/MWh -> $/kWh)
+      - 'Hourly Energy Output': selected solar panel & available roof area cap
+      - 'Monthly KWH Prices' (if present in older workbook versions): monthly HOEP
     """
     wb = openpyxl.load_workbook(charts_path, read_only=True, data_only=True)
-    ws = wb[config.HOEP_SHEET]
-    rows = list(ws.iter_rows(min_row=2, max_row=8, min_col=2, max_col=14, values_only=True))
+    sheet_names = set(wb.sheetnames)
+
+    # 1. 'Hourly Energy Costs' (24-hr LMP $/MWh)
+    df_lmp: Optional[pd.DataFrame] = None
+    lmp_by_hour: Optional[Dict[int, float]] = None
+    if config.LMP_SHEET in sheet_names:
+        ws_lmp = wb[config.LMP_SHEET]
+        lmp_rows = list(ws_lmp.iter_rows(min_row=6, max_row=29, min_col=2, max_col=3, values_only=True))
+        records = []
+        lmp_by_hour = {}
+        for hr_idx, r in enumerate(lmp_rows, start=1):
+            price_mwh = float(r[1])
+            lmp_by_hour[hr_idx] = price_mwh / 1000.0
+            records.append({"hour": hr_idx, "lmp_cad_per_mwh": price_mwh, "lmp_cad_per_kwh": price_mwh / 1000.0})
+        df_lmp = pd.DataFrame(records)
+
+    # 2. 'Hourly Energy Output' (panel & 10,640 m^2 audit cap)
+    audit_pv_max_kw = config.P_PV_MAX_KW
+    panel_spec: Optional[Dict[str, Any]] = None
+    if config.PV_OUTPUT_SHEET in sheet_names:
+        ws_out = wb[config.PV_OUTPUT_SHEET]
+        row3 = next(ws_out.iter_rows(min_row=3, max_row=3, min_col=2, max_col=8, values_only=True), None)
+        if row3 and row3[0] is not None:
+            watts = float(row3[1])
+            area_m2 = float(row3[2])
+            eff = float(row3[3])
+            avail_m2 = float(row3[5])
+            max_panels = float(row3[6])
+            audit_pv_max_kw = (watts * max_panels) / 1000.0
+            panel_spec = {
+                "model": str(row3[0]),
+                "watts_per_panel": watts,
+                "panel_area_m2": area_m2,
+                "efficiency": eff,
+                "available_roof_m2": avail_m2,
+                "max_panels": max_panels,
+                "audit_pv_max_kw": audit_pv_max_kw,
+            }
+
+    # 3. Optional 'Monthly KWH Prices'
+    df_hoep: Optional[pd.DataFrame] = None
+    avg_cad_by_month: Optional[Dict[int, float]] = None
+    latest_cad_by_month: Optional[Dict[int, float]] = None
+    if config.HOEP_SHEET in sheet_names:
+        ws_h = wb[config.HOEP_SHEET]
+        rows = list(ws_h.iter_rows(min_row=2, max_row=8, min_col=2, max_col=14, values_only=True))
+        headers = [str(h) for h in rows[0]]
+        df_hoep = pd.DataFrame(rows[1:], columns=headers)
+        df_hoep["Year"] = df_hoep["Year"].astype(int)
+        month_names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+        for m in month_names:
+            df_hoep[m] = pd.to_numeric(df_hoep[m], errors="coerce")
+        df_sorted = df_hoep.sort_values("Year", ascending=False)
+        avg_cad_by_month = {}
+        latest_cad_by_month = {}
+        for m_idx, m_name in enumerate(month_names, start=1):
+            avg_cents = float(df_hoep[m_name].mean(skipna=True))
+            latest_series = df_sorted[m_name].dropna()
+            latest_cents = float(latest_series.iloc[0]) if len(latest_series) else avg_cents
+            avg_cad_by_month[m_idx] = avg_cents / 100.0
+            latest_cad_by_month[m_idx] = latest_cents / 100.0
+
     wb.close()
-
-    headers = [str(h) for h in rows[0]]
-    df_hoep = pd.DataFrame(rows[1:], columns=headers)
-    df_hoep["Year"] = df_hoep["Year"].astype(int)
-    month_names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
-    for m in month_names:
-        df_hoep[m] = pd.to_numeric(df_hoep[m], errors="coerce")
-
-    df_sorted = df_hoep.sort_values("Year", ascending=False)
-    avg_cad_by_month: Dict[int, float] = {}
-    latest_cad_by_month: Dict[int, float] = {}
-    for m_idx, m_name in enumerate(month_names, start=1):
-        avg_cents = float(df_hoep[m_name].mean(skipna=True))
-        latest_series = df_sorted[m_name].dropna()
-        latest_cents = float(latest_series.iloc[0]) if len(latest_series) else avg_cents
-        avg_cad_by_month[m_idx] = avg_cents / 100.0
-        latest_cad_by_month[m_idx] = latest_cents / 100.0
-
-    return df_hoep, avg_cad_by_month, latest_cad_by_month
+    return df_lmp, lmp_by_hour, df_hoep, avg_cad_by_month, latest_cad_by_month, audit_pv_max_kw, panel_spec
 
 
 def load_microgrid_data(
@@ -219,7 +278,7 @@ def load_microgrid_data(
 ) -> MicrogridData:
     """
     Load, clean, and calendar-align UW campus demand, 3 solar PV scenarios,
-    Ontario TOU rates, and IESO Monthly HOEP prices (`Solar data + charts.xlsx`).
+    Ontario TOU+WMS rates, and Hourly Energy Costs (LMP) from `Solar data + charts.xlsx`.
     """
     demand_path = Path(demand_path or config.DEMAND_FILE)
     solar_path = Path(solar_path or config.SOLAR_FILE)
@@ -245,14 +304,29 @@ def load_microgrid_data(
     ]
     prices = np.array([rates[tier] for tier in tiers], dtype=float)
 
+    df_lmp: Optional[pd.DataFrame] = None
+    lmp_vec = prices.copy()
+    df_hoep: Optional[pd.DataFrame] = None
+    hoep_avg_vec = prices.copy()
+    hoep_latest_vec = prices.copy()
+    audit_pv_max_kw = config.P_PV_MAX_KW
+    panel_spec: Optional[Dict[str, Any]] = None
+
     if charts_path.exists():
-        df_hoep, avg_by_m, latest_by_m = _load_monthly_hoep(charts_path)
-        hoep_avg_vec = np.array([avg_by_m[int(m)] for m in merged["month"]], dtype=float)
-        hoep_latest_vec = np.array([latest_by_m[int(m)] for m in merged["month"]], dtype=float)
-    else:
-        df_hoep = None
-        hoep_avg_vec = prices.copy()
-        hoep_latest_vec = prices.copy()
+        (
+            df_lmp,
+            lmp_by_hr,
+            df_hoep,
+            avg_by_m,
+            latest_by_m,
+            audit_pv_max_kw,
+            panel_spec,
+        ) = _load_charts_workbook_extras(charts_path)
+        if lmp_by_hr is not None:
+            lmp_vec = np.array([lmp_by_hr[int(h)] for h in merged["hour"]], dtype=float)
+        if avg_by_m is not None and latest_by_m is not None:
+            hoep_avg_vec = np.array([avg_by_m[int(m)] for m in merged["month"]], dtype=float)
+            hoep_latest_vec = np.array([latest_by_m[int(m)] for m in merged["month"]], dtype=float)
 
     merged["is_weekend_or_holiday"] = [
         (d.weekday() >= 5) or (d in ONTARIO_HOLIDAYS) for d in merged["date"]
@@ -263,11 +337,15 @@ def load_microgrid_data(
         demand_kw=merged["demand_kw"].to_numpy(dtype=float),
         pv_cf=merged[["alpha_s1", "alpha_s2", "alpha_s3"]].to_numpy(dtype=float),
         tou_price=prices,
+        lmp_price=lmp_vec,
         hoep_avg_price=hoep_avg_vec,
         hoep_latest_price=hoep_latest_vec,
         tou_tier=tiers,
         calendar=merged[calendar_cols].copy(),
+        hourly_lmp_df=df_lmp,
         monthly_hoep_df=df_hoep,
+        audit_pv_max_kw=audit_pv_max_kw,
+        panel_spec=panel_spec,
     )
 
 
@@ -281,8 +359,13 @@ def print_data_summary(data: MicrogridData) -> None:
     print(f"PV Scenario 1 CF (%)  : mean={s['pv_s1_mean_pct']:.2f}%, max={s['pv_s1_max_pct']:.2f}%")
     print(f"PV Scenario 2 CF (%)  : mean={s['pv_s2_mean_pct']:.2f}%, max={s['pv_s2_max_pct']:.2f}%")
     print(f"PV Scenario 3 CF (%)  : mean={s['pv_s3_mean_pct']:.2f}%, max={s['pv_s3_max_pct']:.2f}%")
-    print(f"Mean TOU price ($/kWh): ${s['tou_mean_cad_per_kwh']:.4f}")
-    print(f"Mean HOEP 20-25 ($/kWh): ${s['hoep_avg_mean_cad_per_kwh']:.4f} | Latest 24-25: ${s['hoep_latest_mean_cad_per_kwh']:.4f}")
+    print(f"Mean TOU+WMS ($/kWh)  : ${s['tou_mean_cad_per_kwh']:.4f} | Mean LMP ($/kWh): ${s['lmp_mean_cad_per_kwh']:.4f}")
+    if data.panel_spec:
+        ps = data.panel_spec
+        print(
+            f"Roof Audit Spec       : {ps['model']} | {ps['available_roof_m2']:,.0f} m2 -> "
+            f"{ps['max_panels']:,.1f} panels = {ps['audit_pv_max_kw']:,.1f} kW max"
+        )
     tier_counts = pd.Series(data.tou_tier).value_counts().to_dict()
     print(f"TOU hour breakdown    : {tier_counts}")
 
