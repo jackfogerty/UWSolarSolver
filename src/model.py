@@ -97,11 +97,13 @@ class MicrogridSolution:
 
 
 def _get_milestone_schedule(
+    data: MicrogridData,
     params: config.MicrogridParams,
     cfg: config.ModelConfig,
     n_hours: int,
 ) -> Tuple[
     List[int],
+    Dict[int, float],
     Dict[int, float],
     Dict[int, float],
     Dict[int, float],
@@ -119,6 +121,7 @@ def _get_milestone_schedule(
       - grid_scales:   (1 + gamma)^(k-1) if scale_grid_with_growth else 1
       - fade_scales:   (1 - delta)^{a_k} with a_k = (k-1) % 20 on year-21 replacement
       - pv_deg_scales: (1 - omega)^(k-1) if enable_pv_degradation else 1
+      - price_scales:  projected StatCan index ratio Index(2029+k)/Index(2026) if enable_price_escalation else 1
     """
     horizon_scale = float(config.HOURS_PER_YEAR) / float(n_hours)
     if cfg.enable_demand_growth:
@@ -151,6 +154,10 @@ def _get_milestone_schedule(
             k: ((1.0 - params.pv_degradation_rate) ** (k - 1) if cfg.enable_pv_degradation else 1.0)
             for k in years
         }
+        price_scales = {
+            k: (data.price_multiplier_for_year(k) if cfg.enable_price_escalation else 1.0)
+            for k in years
+        }
     else:
         a_factor = config.discount_factor(params.years, params.discount_rate)
         years = [1]
@@ -161,6 +168,7 @@ def _get_milestone_schedule(
         grid_scales = {1: 1.0}
         fade_scales = {1: 1.0}
         pv_deg_scales = {1: 1.0}
+        price_scales = {1: 1.0}
     return (
         years,
         raw_weights,
@@ -170,6 +178,7 @@ def _get_milestone_schedule(
         grid_scales,
         fade_scales,
         pv_deg_scales,
+        price_scales,
     )
 
 
@@ -453,7 +462,8 @@ def solve_microgrid(
         grid_scales,
         fade_scales,
         pv_deg_scales,
-    ) = _get_milestone_schedule(params, cfg, n_hours)
+        price_scales,
+    ) = _get_milestone_schedule(data, params, cfg, n_hours)
     a_annuity = sum(raw_weights.values())
     horizon_scale = float(config.HOURS_PER_YEAR) / float(n_hours)
     day_indices = data.calendar["day_idx"].to_numpy(dtype=int)
@@ -667,6 +677,7 @@ def solve_microgrid(
     for y in milestone_years:
         w_y = year_weights[y]
         phys_y = phys_counts[y] * horizon_scale
+        p_scale_y = price_scales[y]
         for s in scenarios:
             pi_s = params.scenario_probs[s]
             weight_ys = w_y * pi_s * dt_hr
@@ -675,7 +686,7 @@ def solve_microgrid(
                 key = (y, s, t)
                 g_t = g_vars[key]
                 qd_t = qd_vars[key]
-                c_g = float(grid_price_vec[t])
+                c_g = float(grid_price_vec[t]) * p_scale_y
 
                 opex_grid_terms.append(weight_ys * c_g * g_t)
                 if params.c_deg > 0.0:
@@ -800,6 +811,7 @@ def solve_microgrid(
         phys_frac_y = phys_counts[y] / total_phys_years
         d_y = data.demand_kw * demand_scales[y]
         pv_deg_y = pv_deg_scales[y]
+        p_scale_y = price_scales[y]
         for s in scenarios:
             pi_s = params.scenario_probs[s]
             alpha_s = data.pv_cf[:, s - 1]
@@ -823,7 +835,7 @@ def solve_microgrid(
 
                 peak_grid_observed = max(peak_grid_observed, g_val)
 
-                c_g = float(grid_price_vec[t])
+                c_g = float(grid_price_vec[t]) * p_scale_y
                 opex_grid_disc += disc_w * c_g * g_val
                 opex_deg_disc += disc_w * params.c_deg * qd_val
                 carbon_cost_disc += disc_w * carbon_price_per_kwh * g_val

@@ -136,7 +136,7 @@ def plot_core_comparison(results_dir: Path, fig_dir: Path) -> Path:
     selected_ids = [
         "baseline_ms2",
         "optimal_ms2_relaxed",
-        "optimal_ms2_r4pct",
+        "optimal_ms2_constant_price",
         "optimal_ms2_demand_flex",
         "optimal_ms2_carbon_170",
         "obj_ms2_min_grid_energy",
@@ -145,9 +145,9 @@ def plot_core_comparison(results_dir: Path, fig_dir: Path) -> Path:
     ]
     label_map: Dict[str, str] = {
         "baseline_ms2": "MS2 Baseline\n(No PV/BESS)",
-        "optimal_ms2_relaxed": "MS2 Base\n(r=7%, Cost Min)",
-        "optimal_ms2_r4pct": "MS2 Low Disc.\n(r=4%)",
-        "optimal_ms2_demand_flex": "MS2 + Demand\nFlexibility",
+        "optimal_ms2_relaxed": "MS2 Base\n(r=4%, Esc.)",
+        "optimal_ms2_constant_price": "MS2 Constant\n2026 Prices",
+        "optimal_ms2_demand_flex": "MS2 + Flex\n(±5% Shift)",
         "optimal_ms2_carbon_170": "MS2 + Carbon\n($170/t CO2)",
         "obj_ms2_min_grid_energy": "Alt Obj:\nMin Grid MWh",
         "obj_ms2_min_peak_grid": "Alt Obj:\nMin Peak kW",
@@ -247,7 +247,13 @@ def plot_dispatch_and_soc(results_dir: Path, fig_dir: Path) -> Path:
     )
     ax.plot(hrs, df_base["demand_effective_kw"] / 1e3, color="black", lw=1.6, label="Campus Demand (MW)")
     pv_kw_est = float(df_base["pv_used_kw"].max())
-    title_a = "A. Summer Peak Dispatch (r=4%: K_PV = 6,977 kW, No BESS)" if pv_kw_est > 10 else "A. Summer Peak Dispatch"
+    bess_kw_est = float(df_base["bess_discharge_kw"].max())
+    if pv_kw_est > 10 and bess_kw_est > 10:
+        title_a = "A. Summer Peak Dispatch (Base Optimal r=4%: Solar PV + BESS)"
+    elif pv_kw_est > 10:
+        title_a = "A. Summer Peak Dispatch (Base Optimal r=4%: Solar PV = 6,977 kW)"
+    else:
+        title_a = "A. Summer Peak Dispatch (Base Optimal r=4%)"
     ax.set_title(title_a)
     ax.set_ylabel("Power (MW)")
     ax.legend(loc="upper right", ncol=3)
@@ -471,15 +477,15 @@ def plot_tractability_and_tariffs(results_dir: Path, fig_dir: Path) -> Path:
     tou_mean_cad = float(hourly_in["tou_avg_cad_kwh"].mean())
     lmp_mean_cad = float(hourly_in["lmp_avg_cad_kwh"].mean()) if "lmp_avg_cad_kwh" in hourly_in.columns else 0.060
 
-    tar_ids = ["optimal_ms2_relaxed", "optimal_ms2_r4pct", "optimal_ms2_r4pct_audit_roof", "tariff_lmp"]
+    tar_ids = ["optimal_ms2_relaxed", "optimal_ms2_constant_price", "optimal_ms2_audit_roof", "tariff_lmp"]
     sub_tar = df[df["experiment_id"].isin(tar_ids)].copy()
     sub_tar["order"] = sub_tar["experiment_id"].map({k: i for i, k in enumerate(tar_ids)})
     sub_tar = sub_tar.sort_values("order")
     tar_labels = [
-        f"MS2 TOU+WMS\nr=7% (${tou_mean_cad:.3f})",
-        "MS2 TOU+WMS\nr=4% (6.98 MW)",
+        "MS2 TOU+WMS\nr=4%, Esc. Price",
+        f"Constant 2026\nTOU (${tou_mean_cad:.3f})",
         "Roof Audit Cap\nr=4% (2.47 MW)",
-        f"Hourly LMP\n(${lmp_mean_cad:.3f}/kWh)",
+        f"Hourly LMP Yr-1\n(${lmp_mean_cad:.3f}/kWh)",
     ]
     x_r = np.arange(len(sub_tar))
     w = 0.36

@@ -57,9 +57,30 @@ class MicrogridData:
     tou_tier: List[str]          # Length: 8760 ('off_peak', 'mid_peak', 'on_peak')
     calendar: pd.DataFrame       # Columns: t, day_idx, date, month, day, hour, is_weekend_or_holiday
     hourly_lmp_df: Optional[pd.DataFrame] = None    # 24-hr Locational Marginal Price ($/MWh)
+    price_index_df: Optional[pd.DataFrame] = None   # Historical StatCan index + trendline fit
+    price_index_base_2026: float = 100.0            # 2026 baseline index value for normalization
+    price_forecast_slope_per_yr: float = 0.0        # Linear annual index increase (pts/yr)
+    price_forecast_intercept_2014: float = 100.0    # Linear trend intercept at 2014.0
     monthly_hoep_df: Optional[pd.DataFrame] = None  # Optional historical HOEP (cents/kWh)
     audit_pv_max_kw: float = config.P_PV_MAX_KW     # From 'Available working space'/'Hourly Energy Output'
     panel_spec: Optional[Dict[str, Any]] = None     # Selected solar panel spec from workbook
+
+    def price_multiplier_for_year(self, operating_year_k: int) -> float:
+        """
+        Forecast electricity price escalation multiplier for project operating year
+        k (where k=1 corresponds to PROJECT_START_YEAR=2030) relative to 2026 base.
+        Uses the linear trend fitted to StatCan 'Electric power selling price indexes,
+        national total' (2010-2026) in 'Solar data + charts.xlsx' -> 'Hourly Energy Costs'.
+        """
+        if self.price_forecast_slope_per_yr <= 0.0 or self.price_index_base_2026 <= 0.0:
+            return 1.0
+        cal_year = float(config.PROJECT_START_YEAR + operating_year_k - 1) + 0.5
+        yrs_after_2014 = cal_year - 2014.0
+        projected_idx = (
+            self.price_forecast_slope_per_yr * yrs_after_2014
+            + self.price_forecast_intercept_2014
+        )
+        return max(1.0, float(projected_idx / self.price_index_base_2026))
 
     def summary_dict(self) -> Dict[str, float]:
         """Return summary statistics for verification against MS 2 benchmarks."""
@@ -191,6 +212,10 @@ def _load_charts_workbook_extras(
     Optional[pd.DataFrame],
     Optional[Dict[int, float]],
     Optional[pd.DataFrame],
+    float,
+    float,
+    float,
+    Optional[pd.DataFrame],
     Optional[Dict[int, float]],
     Optional[Dict[int, float]],
     float,
@@ -198,19 +223,56 @@ def _load_charts_workbook_extras(
 ]:
     """
     Parse updated sheets in `data/Solar data + charts.xlsx`:
-      - 'Hourly Energy Costs': 24-hr Locational Marginal Price ($/MWh -> $/kWh)
+      - 'Hourly Energy Costs': 24-hr Locational Marginal Price ($/MWh -> $/kWh) AND
+        monthly 'Electric power selling price indexes, national total' (2010-2026) for future price trend
       - 'Hourly Energy Output': selected solar panel & available roof area cap
       - 'Monthly KWH Prices' (if present in older workbook versions): monthly HOEP
     """
     wb = openpyxl.load_workbook(charts_path, read_only=True, data_only=True)
     sheet_names = set(wb.sheetnames)
 
-    # 1. 'Hourly Energy Costs' (24-hr LMP $/MWh)
+    # 1. 'Hourly Energy Costs' (24-hr LMP $/MWh + 2010-2026 Selling Price Index trend)
     df_lmp: Optional[pd.DataFrame] = None
     lmp_by_hour: Optional[Dict[int, float]] = None
+    df_price_idx: Optional[pd.DataFrame] = None
+    base_2026 = 100.0
+    slope_per_yr = 0.0
+    intercept_2014 = 100.0
     if config.LMP_SHEET in sheet_names:
         ws_lmp = wb[config.LMP_SHEET]
-        lmp_rows = list(ws_lmp.iter_rows(min_row=6, max_row=29, min_col=2, max_col=3, values_only=True))
+        all_hec = list(ws_lmp.iter_rows(min_row=2, max_row=29, values_only=True))
+        # Row 2 (all_hec[0]) = dates, Row 3 (all_hec[1]) = index values
+        date_row = all_hec[0][2:] if len(all_hec) >= 2 else ()
+        val_row = all_hec[1][2:] if len(all_hec) >= 2 else ()
+        idx_records = []
+        for d_cell, v_cell in zip(date_row, val_row):
+            if isinstance(d_cell, (dt.datetime, dt.date)) and v_cell is not None:
+                yrs_2014 = (float(d_cell.year) + (float(d_cell.month) - 0.5) / 12.0) - 2014.0
+                idx_records.append(
+                    {
+                        "date": d_cell.date() if isinstance(d_cell, dt.datetime) else d_cell,
+                        "year": int(d_cell.year),
+                        "month": int(d_cell.month),
+                        "years_after_2014": yrs_2014,
+                        "price_index": float(v_cell),
+                    }
+                )
+        if idx_records:
+            df_price_idx = pd.DataFrame(idx_records)
+            slope_f, intercept_f = np.polyfit(
+                df_price_idx["years_after_2014"].to_numpy(dtype=float),
+                df_price_idx["price_index"].to_numpy(dtype=float),
+                1,
+            )
+            slope_per_yr = float(slope_f)
+            intercept_2014 = float(intercept_f)
+            sub_2026 = df_price_idx[df_price_idx["year"] == 2026]["price_index"]
+            base_2026 = float(sub_2026.mean()) if len(sub_2026) else float(slope_per_yr * 12.5 + intercept_2014)
+            df_price_idx["fitted_trend"] = (
+                slope_per_yr * df_price_idx["years_after_2014"] + intercept_2014
+            )
+
+        lmp_rows = [r[1:3] for r in all_hec[4:28]]
         records = []
         lmp_by_hour = {}
         for hr_idx, r in enumerate(lmp_rows, start=1):
@@ -266,7 +328,19 @@ def _load_charts_workbook_extras(
             latest_cad_by_month[m_idx] = latest_cents / 100.0
 
     wb.close()
-    return df_lmp, lmp_by_hour, df_hoep, avg_cad_by_month, latest_cad_by_month, audit_pv_max_kw, panel_spec
+    return (
+        df_lmp,
+        lmp_by_hour,
+        df_price_idx,
+        base_2026,
+        slope_per_yr,
+        intercept_2014,
+        df_hoep,
+        avg_cad_by_month,
+        latest_cad_by_month,
+        audit_pv_max_kw,
+        panel_spec,
+    )
 
 
 def load_microgrid_data(
@@ -278,7 +352,8 @@ def load_microgrid_data(
 ) -> MicrogridData:
     """
     Load, clean, and calendar-align UW campus demand, 3 solar PV scenarios,
-    Ontario TOU+WMS rates, and Hourly Energy Costs (LMP) from `Solar data + charts.xlsx`.
+    Ontario TOU+WMS rates, and Hourly Energy Costs (LMP + future price index)
+    from `Solar data + charts.xlsx`.
     """
     demand_path = Path(demand_path or config.DEMAND_FILE)
     solar_path = Path(solar_path or config.SOLAR_FILE)
@@ -306,6 +381,10 @@ def load_microgrid_data(
 
     df_lmp: Optional[pd.DataFrame] = None
     lmp_vec = prices.copy()
+    df_price_idx: Optional[pd.DataFrame] = None
+    base_2026 = 100.0
+    slope_per_yr = 0.0
+    intercept_2014 = 100.0
     df_hoep: Optional[pd.DataFrame] = None
     hoep_avg_vec = prices.copy()
     hoep_latest_vec = prices.copy()
@@ -316,6 +395,10 @@ def load_microgrid_data(
         (
             df_lmp,
             lmp_by_hr,
+            df_price_idx,
+            base_2026,
+            slope_per_yr,
+            intercept_2014,
             df_hoep,
             avg_by_m,
             latest_by_m,
@@ -343,6 +426,10 @@ def load_microgrid_data(
         tou_tier=tiers,
         calendar=merged[calendar_cols].copy(),
         hourly_lmp_df=df_lmp,
+        price_index_df=df_price_idx,
+        price_index_base_2026=base_2026,
+        price_forecast_slope_per_yr=slope_per_yr,
+        price_forecast_intercept_2014=intercept_2014,
         monthly_hoep_df=df_hoep,
         audit_pv_max_kw=audit_pv_max_kw,
         panel_spec=panel_spec,
@@ -360,6 +447,12 @@ def print_data_summary(data: MicrogridData) -> None:
     print(f"PV Scenario 2 CF (%)  : mean={s['pv_s2_mean_pct']:.2f}%, max={s['pv_s2_max_pct']:.2f}%")
     print(f"PV Scenario 3 CF (%)  : mean={s['pv_s3_mean_pct']:.2f}%, max={s['pv_s3_max_pct']:.2f}%")
     print(f"Mean TOU+WMS ($/kWh)  : ${s['tou_mean_cad_per_kwh']:.4f} | Mean LMP ($/kWh): ${s['lmp_mean_cad_per_kwh']:.4f}")
+    if data.price_forecast_slope_per_yr > 0.0:
+        mults = {k: round(data.price_multiplier_for_year(k), 4) for k in config.DEFAULT_MILESTONE_YEARS}
+        print(
+            f"Price Index Forecast  : +{data.price_forecast_slope_per_yr:.3f}/yr "
+            f"(2026 base={data.price_index_base_2026:.2f}) -> mults k={{1,10,20,30}}: {mults}"
+        )
     if data.panel_spec:
         ps = data.panel_spec
         print(

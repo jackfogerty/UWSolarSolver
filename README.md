@@ -76,7 +76,7 @@ python src/data_loader.py
 # 2. Run fast 1-week sanity tests & automated constraint assertions
 python src/model.py
 
-# 3. Run the full 46-run experiment suite (+ rep-year benchmark) & generate reports
+# 3. Run the full 47-run experiment suite (+ rep-year & discount benchmarks) & generate reports
 python src/experiments.py
 
 #    Or regenerate RESULTS_SUMMARY.md and experiment_summary.txt from existing CSVs:
@@ -97,7 +97,7 @@ data = load_microgrid_data()
 
 params = MicrogridParams(
     years=30,
-    discount_rate=0.07,             # r = 7%/yr real (sensitivity tests: 4% and 10%)
+    discount_rate=0.04,             # r = 4%/yr real (sensitivity tests: 7% and 10%)
     demand_growth_rate=0.022,       # gamma = 2.2%/yr demand & grid connection growth
     carbon_price_per_tonne=170.0,   # Optional carbon price ($/tCO2e)
 )
@@ -107,6 +107,7 @@ cfg = ModelConfig(
     solver_name="auto",                # 'auto' (Gurobi if licensed, else HiGHS), 'gurobi', or 'highs'
     use_binary_bess_dispatch=False,    # True = full binary u_{t,s,k} MILP; False = LP-relaxed BESS dispatch
     enable_demand_growth=True,         # True = 4 rep years {1,10,20,30} with (1+gamma)^(k-1) scaling
+    enable_price_escalation=True,      # True = escalates grid tariffs via StatCan price index trend (2030-2059)
     enable_battery_fade=True,          # True = (1-delta)^(a_k)*K_E with 2050 year-21 replacement reset
     enable_battery_replacement=True,   # True = includes c^R*K_P*(1+r)^(-20) and resets age a_30=9
     enable_pv_degradation=True,        # True = (1-omega)^(k-1)*alpha_{t,s}*K_PV (omega=0.7%/yr)
@@ -137,7 +138,7 @@ print(sol.solver_used, sol.status, sol.k_pv_kw, sol.k_e_kwh, sol.total_discounte
 
 ### 1. Start Here for Human-Readable Tables
 - **[results/RESULTS_SUMMARY.md](results/RESULTS_SUMMARY.md)** (best viewed in VS Code / GitHub Markdown preview) and **[results/experiment_summary.txt](results/experiment_summary.txt)** summarize all experiments in plain-English tables:
-  1. **Core MS 2 Scenarios, Discount-Rate Sensitivity, Group-of-5, Alternative Objectives & Tariffs**
+  1. **Core MS 2 Scenarios, Discount-Rate Sensitivity (`4%`, `7%`, `10%`), Group-of-5, Alternative Objectives & Tariffs**
   2. **Solver Tractability** (Full Binary MILP vs. LP-Relaxed Dispatch) & **Representative-Year Solve-Time Benchmark** (`1` vs. `4` vs. `30` years)
   3. **2-Parameter Sensitivity Matrices** (4-hr BESS Cost × TOU+WMS Price)
   4. **Resilience & Stress Cases** (MS 2 `rho=0/25/50%` disruptions, `70%` grid cap, frozen-grid growth & `4-hr` outage)
@@ -152,9 +153,9 @@ print(sol.solver_used, sol.status, sol.k_pv_kw, sol.k_e_kwh, sol.total_discounte
 | `b_bess` | `0` or `1` | Binary indicator linking stage-1 BESS capacities (`K_E <= E_max*b`, `K_P <= P_max*b`). |
 | `g_peak_kw` | **kW** | Maximum hourly power drawn from the Ontario provincial grid (`16,600 kW` in Year 1, scaling by `(1+0.022)^(k-1)` to `31,196 kW` in Year 30). |
 | `capex_total_cad` | **$ CAD** | Upfront PV CAPEX (`$2,588/kW`) + BESS CAPEX (`$3,051/kW`) + discounted 2050 BESS replacement (`$2,440.80/kW * (1+r)^(-20)`). |
-| `opex_grid_discounted_cad` | **$ CAD** | 30-year present value (`A = 12.4090` at `r=7%`) of expected grid electricity purchases across representative years `{1, 10, 20, 30}`. |
+| `opex_grid_discounted_cad` | **$ CAD** | 30-year present value (`A = 17.2920` at `r=4%`) of expected escalated grid electricity purchases across representative years `{1, 10, 20, 30}`. |
 | `total_discounted_cost_cad` | **$ CAD** | Total 30-year net present cost (`CAPEX + discounted 2050 replacement + O&M + grid OPEX + carbon/unserved penalties if enabled`). |
-| `savings_vs_baseline_cad` | **$ CAD** | Net 30-year savings relative to the MS 2 Existing UW Baseline (`$180.03M`; `+$` = cheaper than baseline). |
+| `savings_vs_baseline_cad` | **$ CAD** | Net 30-year savings relative to the MS 2 Existing UW Baseline (`$360.99M`; `+$` = cheaper than baseline). |
 | `expected_annual_co2_tonnes` | **t CO2e/yr** | Undiscounted 30-yr average annual grid emissions (`0.059 kg CO2e/kWh` Ontario intensity, Eq. 3–4). |
 | `expected_annual_unserved_mwh` / `pct_demand_served` | **MWh/yr** / **%** | Unserved campus demand and percentage of demand served during grid disruptions or feeder limits. |
 | `mip_gap` | fraction | Solver optimality gap (`0.0` = proven global optimum). |
@@ -162,19 +163,20 @@ print(sol.solver_used, sol.status, sol.k_pv_kw, sol.k_e_kwh, sol.total_discounte
 | `validation_passed` | `True`/`False` | Automated assertion verifying power balance, PV degradation, SOC continuity, capacity fade, 4-hr ratio, export bounds, and daily demand conservation. |
 
 ### 3. Key Analytical Takeaways from Latest Results
-- **Discount Rate Comparison (`r = 4%, 7%, 10%` in [discount_rate_comparison.csv](results/discount_rate_comparison.csv)):** Because OEB TOU+WMS averages `$0.1173/kWh` while solar PV costs `$2,588/kW` + `$27/kW-yr` O&M and degrades at `0.7%/yr`, PV (`$2,923.04/kW` lifecycle vs. `$2,699.00/kW` savings at `7%`) is not built at **`r = 7%`** (`$180.03M`) or **`r = 10%`** (`$131.74M`, `0 kW` PV, `7,946 t/yr` CO2e). At **`r = 4%`** (`A = 17.2920`), the solver installs the full **`6,977 kW`** PV array (`$18.06M` CAPEX + `$3.26M` O&M), reducing total 30-yr discounted cost to `$257.53M` vs. its matched `4%` baseline (`$262.11M`) — saving **`$4.58M` (`+1.75%`)** and cutting emissions by **`7.61%`** (`7,341 t/yr`). Under the `10,640 m^2` Roof Audit Cap (`JA Solar 720W`), `r = 4%` installs **`2,466 kW`** (`$260.49M`, `7,732 t/yr`).
-- **When BESS & PV Become Economically Optimal:**
-  1. **Lower BESS Costs / Higher Tariffs (`04_sensitivity_2d_heatmaps.png`):** Under `TOU+WMS x1.25`, PV jumps straight to **`6,977 kW`**. BESS becomes cost-optimal once 4-hr BESS capital/replacement costs fall to **`0.20x`** (`$610/kW` -> full **`40,000 kWh / 10,000 kW`** BESS even at `1.00x` TOU+WMS) or **`0.35x`** at `1.50x–2.00x` TOU+WMS (`22,062–40,000 kWh`).
-  2. **Grid Supply Constraints (`stress_cases.csv`):** Under a **`70%` constrained grid cap (`11,620 kW`)**, the optimal design installs **`6,977 kW` PV + `19,708 kWh / 4,927 kW` BESS**, slashing unserved load by **`91%`** (from `3,426.55 MWh/yr` down to `310.09 MWh/yr`) and total VOLL-adjusted cost from `$563.39M` to `$202.08M`. Under un-upgraded `16.6 MW` frozen grid + `2.2%/yr` demand growth, the solver deploys **`6,977 kW` PV + `17,100 kWh` BESS** (shrinking to **`7,447 kWh`** when paired with `±5%` demand flexibility).
-  3. **Alternative Grid / Emissions Objectives:** Minimizing total grid energy, peak grid draw, or carbon emissions builds maximum **`6,977 kW` PV + `40,000 kWh / 10,000 kW` BESS** (`$227.84M`, cutting peak 30-yr grid draw from `31.08 MW` to **`26.73 MW`**).
-- **Demand Flexibility (`±5%` daily-conserved):** Reduces 30-year MS 2 cost by **`$1.96M`** (`$180.03M` → `$178.07M`) by shifting daytime load into off-peak hours without new hardware.
-- **MS 2 Resilience Stress Test (`rho = 0, 0.25, 0.50`) & 4-Hr Outage:** With fixed `r = 7%` assets (`0 kW` PV/BESS), losing `25%` or `50%` of grid capacity during a 4-hr summer peak disruption results in `20.58 MWh/yr` (`99.985%` served) and `43.64 MWh/yr` (`99.968%` served) unserved energy; adding `6,977 kW` PV + `25,000 kWh / 6,250 kW` BESS during a full `4-hr` outage cuts unserved energy by **`66%`** (`64.61` → `21.99 MWh/yr`, `99.977%` served).
-- **Representative-Year Tractability (`rep_year_benchmark.csv`):** Modeling `4` representative years (`{1, 10, 20, 30}`, `105,120` Stage-2 steps) solves the full 8,760-hour stochastic model in **`72.29s`** total (`11.66s` build + `60.63s` solve) vs. **`52.81s`** for a single static year (`26,280` steps). On a 1-week (`168h`) scaling test, modeling all `30` individual years takes **`13.14s`** vs. **`0.73s`** (`18x` slower, within `0.74%` of the 4-rep-year cost estimate `$189.95M` vs. `$191.37M`). Across all Year-1 LP-relaxed runs, `max(q^c * q^d) = 0.00e+00`, proving exact dispatch equivalence with the 26,280-binary MILP while solving up to `5x` faster (`18.62s` vs. `93.51s` on Forced BESS).
+- **Base MS 2 Economics (`r = 4%` + StatCan Electricity Price Escalation):** Incorporating the linear electricity price trend from `'Hourly Energy Costs'` in [Solar data + charts.xlsx](data/Solar%20data%20+%20charts.xlsx) (`1.083x` in 2030 up to `1.737x` in 2059 vs. 2026) at `r = 4%` (`A = 17.2920`), the base optimal design builds the **full `6,977 kW` (`6.98 MW`) rooftop PV array** (`$18.06M` CAPEX + `$3.26M` discounted O&M), lowering total 30-yr discounted cost from `$360.99M` to **`$348.02M`** — saving **`$12.96M` (`+3.59%`)** and cutting annual grid emissions by **`7.61%`** (`7,946` $\rightarrow$ `7,341 t CO2e/yr`, reducing peak 30-yr grid draw from `31.08 MW` to **`29.98 MW`**). Under the **`10,640 m^2` Roof Audit Cap** (`JA Solar 720W` bifacial), the solver installs the full audited **`2,466 kW`** PV (`$356.41M`, saving **`$4.58M`**, `7,732 t/yr` CO2e).
+- **Discount Rate Sensitivity ([discount_rate_comparison.csv](results/discount_rate_comparison.csv)):** With future electricity price escalation included, full **`6,977 kW` PV** remains cost-optimal at both **`r = 4%`** (saving **`$12.96M` / `+3.59%`** vs. `$360.99M` matched baseline) and **`r = 7%`** (`$235.70M` vs. `$239.44M` matched baseline, saving **`$3.74M` / `+1.56%`**), and only drops to `0 kW` PV at **`r = 10%`** (`$169.79M`).
+- **When BESS Becomes Economically Optimal:**
+  1. **Lower BESS Costs / Higher Tariffs (`04_sensitivity_2d_heatmaps.png`):** Under `r = 4%` Year-1 static, **`6,977 kW` PV** is already optimal across the entire grid (`1.00x–2.00x` TOU+WMS). BESS becomes cost-optimal once 4-hr BESS capital/replacement costs fall to **`0.20x`** (`$610/kW` $\rightarrow$ full **`40,000 kWh / 10,000 kW`** BESS at `1.00x` TOU+WMS), **`0.35x`** at `>=1.50x` TOU+WMS, or **`0.50x`** at `2.00x` TOU+WMS.
+  2. **Grid Supply Constraints (`stress_cases.csv`):** Under a **`70%` constrained grid cap (`11,620 kW`)**, the optimal design installs **`6,977 kW` PV + `22,198 kWh / 5,550 kW` BESS**, slashing unserved load by **`91.5%`** (from `3,426.55 MWh/yr` down to `290.90 MWh/yr`) and VOLL-adjusted cost from `$785.08M` to `$269.51M`. Under un-upgraded `16.6 MW` frozen grid + `2.2%/yr` demand growth, the solver deploys **`6,977 kW` PV + `22,617 kWh` BESS** (shrinking to **`11,995 kWh`** when paired with `±5%` demand flexibility).
+  3. **Alternative Grid / Emissions Objectives:** Minimizing total grid energy, peak grid draw, or carbon emissions builds maximum **`6,977 kW` PV + `40,000 kWh / 10,000 kW` BESS** (`$402.82M`, cutting peak 30-yr grid draw from `31.08 MW` to **`26.73 MW`**).
+- **Demand Flexibility (`±5%` daily-conserved):** Reduces 30-year MS 2 cost by another **`$3.92M`** (`$348.02M` $\rightarrow$ `$344.10M`) by shifting daytime load into off-peak hours without new hardware.
+- **MS 2 Resilience Stress Test (`rho = 0, 0.25, 0.50`) & 4-Hr Outage:** With fixed base `r = 4%` assets (`6,977 kW` PV, `0 kW` BESS), losing `25%` or `50%` of grid capacity during a 4-hr summer peak disruption results in only **`4.47 MWh/yr`** (`99.997%` served) and **`26.30 MWh/yr`** (`99.981%` served) unserved energy; adding `25,000 kWh / 6,250 kW` BESS during a full `4-hr` outage (`rho = 1.0`) cuts unserved energy by **`66%`** (`64.61` $\rightarrow$ `21.99 MWh/yr`, `99.977%` served).
+- **Representative-Year Tractability (`rep_year_benchmark.csv`):** Modeling `4` representative years (`{1, 10, 20, 30}`, `105,120` Stage-2 steps) solves the full 8,760-hour stochastic model in **`313.10s`** total (`11.61s` build + `301.48s` solve) vs. **`59.99s`** for a single static year (`26,280` steps). On a 1-week (`168h`) scaling test, modeling all `30` individual years takes **`15.90s`** vs. **`0.75s`** (`21x` slower, within `0.65%` of the 4-rep-year cost estimate `$274.86M` vs. `$276.67M`). Across all Year-1 LP-relaxed runs, `max(q^c * q^d) = 0.00e+00`, proving exact dispatch equivalence with the 26,280-binary MILP while solving up to `3.6x` faster (`26.11s` vs. `93.43s` on Forced BESS).
 
 ### 4. Interpreting the Figures (`figures/`)
-1. **[01_input_profiles.png](figures/01_input_profiles.png):** Hourly and monthly UW demand distributions (5th/75th/95th percentiles), 3-scenario solar PV capacity factor profiles, and `Hourly Energy Costs` (LMP mean `$0.0602/kWh`) vs. OEB TOU+WMS (`$0.1173/kWh`).
-2. **[02_core_comparison.png](figures/02_core_comparison.png):** 30-year cost breakdown (PV CAPEX, BESS CAPEX + 2050 replacement, OPEX, carbon), annual $\text{CO}_2\text{e}$ reductions, and peak grid draw across MS 2 core models and alternative objectives.
-3. **[03_dispatch_and_bess_soc.png](figures/03_dispatch_and_bess_soc.png):** Peak summer week operations showing PV+Grid stacking (`r = 4%` `6,977 kW` PV), active BESS (`19.7 MWh` under `70%` grid cap) dispatch & state-of-charge cycling, and `±5%` flexible load shifting.
+1. **[01_input_profiles.png](figures/01_input_profiles.png):** Hourly and monthly UW demand distributions (5th/75th/95th percentiles), 3-scenario solar PV capacity factor profiles, and `Hourly Energy Costs` (LMP mean `$0.0602/kWh`) vs. 2026 OEB TOU+WMS (`$0.1173/kWh`).
+2. **[02_core_comparison.png](figures/02_core_comparison.png):** 30-year cost breakdown (PV CAPEX, BESS CAPEX + 2050 replacement, OPEX, carbon), annual $\text{CO}_2\text{e}$ reductions, and peak grid draw across MS 2 core models (`r=4%`, escalated vs. constant prices) and alternative objectives.
+3. **[03_dispatch_and_bess_soc.png](figures/03_dispatch_and_bess_soc.png):** Peak summer week operations showing PV+Grid stacking (`r = 4%` `6,977 kW` PV), active BESS (`22.2 MWh` under `70%` grid cap) dispatch & state-of-charge cycling, and `±5%` flexible load shifting.
 4. **[04_sensitivity_2d_heatmaps.png](figures/04_sensitivity_2d_heatmaps.png):** 2D sweep showing optimal PV (`MW`), 4-hr BESS capacity (`MWh`), and total discounted cost (`$M`) across BESS cost (`0.20x–1.00x`) and electricity price (`1.00x–2.00x`).
 5. **[05_resilience_stress_and_growth.png](figures/05_resilience_stress_and_growth.png):** Unserved load vs. optimal BESS across MS 2 `rho=0/25/50%` tests, `70%` grid cap, frozen-grid growth, and 4-hr summer peak outage dispatch.
-6. **[06_tractability_and_tariffs.png](figures/06_tractability_and_tariffs.png):** Solve time & MIP gap comparison (Full Binary MILP vs. LP relaxation) and OEB TOU+WMS (`r=7%` / `r=4%` / `2.47 MW` roof audit) vs. Hourly LMP (`$0.060/kWh`).
+6. **[06_tractability_and_tariffs.png](figures/06_tractability_and_tariffs.png):** Solve time & MIP gap comparison (Full Binary MILP vs. LP relaxation) and escalated vs. constant TOU+WMS, `2.47 MW` roof audit, and Year-1 Hourly LMP (`$0.060/kWh`).

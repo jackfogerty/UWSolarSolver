@@ -53,10 +53,11 @@ SCENARIO_PROBS: Dict[int, float] = {1: 1.0 / 3.0, 2: 1.0 / 3.0, 3: 1.0 / 3.0}
 
 
 # ---------------------------------------------------------------------------
-# Financial & Horizon Parameters (Updated to MSE 332 MS 2 .pdf)
+# Financial & Horizon Parameters (r = 4% Real Discount Rate + 2030-2059 Horizon)
 # ---------------------------------------------------------------------------
 PLANNING_HORIZON_YEARS: int = 30  # 2030-2059 (30-year financial planning horizon)
-DISCOUNT_RATE: float = 0.07       # 7.0% real annual discount rate (Infrastructure Australia 2021)
+PROJECT_START_YEAR: int = 2030    # Calendar year corresponding to k = 1
+DISCOUNT_RATE: float = 0.04       # 4.0% real annual discount rate (MS 2 lower-bound / base)
 
 # Representative operating years k in K = {1, 10, 20, 30} and their year blocks Y_k
 DEFAULT_MILESTONE_YEARS: Tuple[int, ...] = (1, 10, 20, 30)
@@ -239,9 +240,10 @@ class ModelConfig:
     objective: str = "min_cost"  # 'min_cost', 'min_grid_energy', 'min_peak_grid', 'min_carbon', 'min_unserved'
     use_binary_bess_dispatch: bool = True  # u_{t,s,k} binary vs. LP relaxation
 
-    # Base MS 2 formulation features (enabled by default per updated MSE 332 MS 2 .pdf)
+    # Base MS 2 formulation features
     enable_demand_growth: bool = True         # Rep years {1, 10, 20, 30} with (1+gamma)^(k-1)
     scale_grid_with_growth: bool = True       # Constraint (3): G_max * (1+gamma)^(k-1)
+    enable_price_escalation: bool = True      # Escalate future grid prices using Solar data + charts.xlsx index trend
     enable_battery_fade: bool = True          # Constraint (5): (1-delta)^(a_k) * K_E
     enable_battery_replacement: bool = True   # Start-of-2050 replacement (c^R*(1+r)^(-20), age resets)
     enable_pv_degradation: bool = True        # Constraint (2): alpha * (1-omega)^(k-1) * K_PV

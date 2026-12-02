@@ -112,6 +112,24 @@ def _export_input_summaries(data: MicrogridData, out_dir: Path) -> None:
 
     if data.hourly_lmp_df is not None:
         data.hourly_lmp_df.to_csv(inputs_dir / "input_hourly_lmp.csv", index=False)
+    if data.price_index_df is not None:
+        df_idx = data.price_index_df.copy()
+        df_idx.to_csv(inputs_dir / "input_price_index_historical.csv", index=False)
+        proj_rows = []
+        for y_num in range(1, config.PLANNING_HORIZON_YEARS + 1):
+            cal_yr = config.PROJECT_START_YEAR + y_num - 1
+            mult = data.price_multiplier_for_year(y_num)
+            proj_rows.append(
+                {
+                    "project_year": y_num,
+                    "calendar_year": cal_yr,
+                    "projected_index": round(mult * data.price_index_base_2026, 3),
+                    "price_multiplier_vs_2026": round(mult, 4),
+                    "mean_tou_cad_per_kwh": round(float(np.mean(data.tou_price)) * mult, 4),
+                    "mean_lmp_cad_per_kwh": round(float(np.mean(data.lmp_price)) * mult, 4),
+                }
+            )
+        pd.DataFrame(proj_rows).to_csv(inputs_dir / "input_price_index_forecast.csv", index=False)
     if data.monthly_hoep_df is not None:
         data.monthly_hoep_df.to_csv(inputs_dir / "input_hoep_historical.csv", index=False)
 
@@ -254,11 +272,12 @@ def run_core_experiments(data: MicrogridData, out_dir: Path) -> pd.DataFrame:
 
     # ------------------------------------------------------------------
     # Part A: Full MS 2 Model (4 representative years k in {1, 10, 20, 30})
+    # Base r = 4% + StatCan future electricity price escalation (2030-2059)
     # ------------------------------------------------------------------
     rec, sol = _run_and_log(
         "baseline_ms2",
         "ms2_baseline",
-        "Existing UW Baseline (4-rep-year MS2: r=7%, gamma=2.2%, no PV/BESS)",
+        "Existing UW Baseline (4-rep-year MS2: r=4%, gamma=2.2%, escalated prices)",
         data,
         base_params,
         config.ModelConfig(force_zero_assets=True, use_binary_bess_dispatch=False),
@@ -266,45 +285,54 @@ def run_core_experiments(data: MicrogridData, out_dir: Path) -> pd.DataFrame:
     records.append(rec)
     solutions["baseline_ms2"] = sol
 
-    rec, sol = _run_and_log(
+    rec, sol_opt = _run_and_log(
         "optimal_ms2_relaxed",
         "ms2_base",
-        "MS2 Base Model (4-rep-year, r=7%, fade=2%, export, relaxed u)",
+        "MS2 Base Model (4-rep-year, r=4%, escalated prices, fade=2%, export)",
         data,
         base_params,
-        config.ModelConfig(use_binary_bess_dispatch=False),
-    )
-    records.append(rec)
-    solutions["optimal_ms2_relaxed"] = sol
-
-    # MS 2 Discount Rate Sensitivity Tests (4% and 10% per MS 2 Page 4)
-    p_r4 = replace(base_params, discount_rate=0.04)
-    rec, sol_r4 = _run_and_log(
-        "optimal_ms2_r4pct",
-        "ms2_discount_rate",
-        "MS2 Model at r=4% Real Discount Rate (MS2 low sensitivity)",
-        data,
-        p_r4,
         config.ModelConfig(use_binary_bess_dispatch=False),
         keep_dispatch_df=True,
     )
     records.append(rec)
-    # Save summer peak week dispatch from r=4% (or base if base installed PV)
-    dispatch_pv_sol = sol_r4 if solutions["optimal_ms2_relaxed"].k_pv_kw < 1.0 else solutions["optimal_ms2_relaxed"]
+    solutions["optimal_ms2_relaxed"] = sol_opt
     _save_dispatch_sample(
-        dispatch_pv_sol,
+        sol_opt,
         data,
         out_dir / "dispatch" / "dispatch_base_summer_week.csv",
         milestone_year=1,
         hours_range=(summer_week_start, summer_week_end),
     )
-    sol_r4.dispatch_df = None
+    sol_opt.dispatch_df = None
+
+    # Counterfactual: Constant 2026 electricity prices (disable price escalation)
+    rec, _ = _run_and_log(
+        "optimal_ms2_constant_price",
+        "price_forecast_ablation",
+        "MS2 Counterfactual at r=4% WITHOUT Price Escalation (constant 2026 TOU)",
+        data,
+        base_params,
+        config.ModelConfig(use_binary_bess_dispatch=False, enable_price_escalation=False),
+    )
+    records.append(rec)
+
+    # MS 2 Discount Rate Sensitivity Tests (r = 7% and r = 10% with price escalation)
+    p_r7 = replace(base_params, discount_rate=0.07)
+    rec, _ = _run_and_log(
+        "optimal_ms2_r7pct",
+        "ms2_discount_rate",
+        "MS2 Model at r=7% Real Discount Rate (escalated prices)",
+        data,
+        p_r7,
+        config.ModelConfig(use_binary_bess_dispatch=False),
+    )
+    records.append(rec)
 
     p_r10 = replace(base_params, discount_rate=0.10)
     rec, _ = _run_and_log(
         "optimal_ms2_r10pct",
         "ms2_discount_rate",
-        "MS2 Model at r=10% Real Discount Rate (MS2 high sensitivity)",
+        "MS2 Model at r=10% Real Discount Rate (escalated prices)",
         data,
         p_r10,
         config.ModelConfig(use_binary_bess_dispatch=False),
@@ -441,18 +469,18 @@ def run_core_experiments(data: MicrogridData, out_dir: Path) -> pd.DataFrame:
     rec, _ = _run_and_log(
         "tariff_lmp",
         "tariff_comparison",
-        f"Year-1 Hourly Energy Costs LMP (mean ${float(data.lmp_price.mean()):.4f}/kWh)",
+        f"Year-1 Hourly Energy Costs LMP (mean ${float(data.lmp_price.mean()):.4f}/kWh, r=4%)",
         data,
         base_params,
         config.ModelConfig(enable_demand_growth=False, use_binary_bess_dispatch=False, tariff_mode="lmp"),
     )
     records.append(rec)
 
-    p_audit = replace(base_params, discount_rate=0.04, p_pv_max=data.audit_pv_max_kw)
+    p_audit = replace(base_params, p_pv_max=data.audit_pv_max_kw)
     rec, _ = _run_and_log(
-        "optimal_ms2_r4pct_audit_roof",
+        "optimal_ms2_audit_roof",
         "roof_audit_comparison",
-        f"MS2 r=4% with 10,640 m^2 Roof Audit Cap ({data.audit_pv_max_kw:,.0f} kW, JA Solar 720W)",
+        f"MS2 r=4% + Escalated Prices, 10,640 m^2 Roof Audit ({data.audit_pv_max_kw:,.0f} kW)",
         data,
         p_audit,
         config.ModelConfig(use_binary_bess_dispatch=False),
@@ -830,8 +858,8 @@ def run_discount_rate_comparison(data: MicrogridData, df_core: pd.DataFrame, out
 
     print("\n=== Running Discount Rate Comparison (r = 4%, 7%, 10% vs. Matched Baseline) ===")
     specs = [
-        (0.04, "baseline_ms2_r4pct", "optimal_ms2_r4pct"),
-        (0.07, "baseline_ms2", "optimal_ms2_relaxed"),
+        (0.04, "baseline_ms2", "optimal_ms2_relaxed"),
+        (0.07, "baseline_ms2_r7pct", "optimal_ms2_r7pct"),
         (0.10, "baseline_ms2_r10pct", "optimal_ms2_r10pct"),
     ]
     for r_val, base_id, opt_id in specs:
@@ -1042,14 +1070,26 @@ def generate_readable_report(out_dir: Path) -> tuple[Path, Path]:
             }
         )
 
+    price_fc_path = out_dir / "inputs" / "input_price_index_forecast.csv"
+    price_fc_line = "- **Future Electricity Price Forecast:** Disabled"
+    if price_fc_path.exists():
+        df_fc = pd.read_csv(price_fc_path)
+        fc_map = {int(r["project_year"]): float(r["price_multiplier_vs_2026"]) for _, r in df_fc.iterrows()}
+        price_fc_line = (
+            f"- **Future Electricity Price Forecast (`Solar data + charts.xlsx`):** Linear StatCan index trend "
+            f"(`2010–2026`, `2014=100`, `2026 base`) -> multipliers `k={{1: {fc_map.get(1,1.0):.3f}x, 10: {fc_map.get(10,1.0):.3f}x, "
+            f"20: {fc_map.get(20,1.0):.3f}x, 30: {fc_map.get(30,1.0):.3f}x}}`"
+        )
+
     md_sections = [
         "# UW Campus Microgrid Optimization — Experiment Results Summary (MSE 332 MS 2)",
         "",
-        "## Model Assumptions & MS 2 Parameters (`MSE 332 MS 2  (1).pdf`)",
+        "## Model Assumptions & MS 2 Parameters (`MSE 332 MS 2  (1).pdf` + `Solar data + charts.xlsx`)",
         f"- **Planning Horizon:** `{manifest['planning_horizon_years']}` years (2030–2059) | **Real Discount Rate r:** `{manifest['discount_rate']*100:.1f}%` | **Annuity Factor A:** `{manifest['discount_factor_A']:.4f}`",
         f"- **Representative Years:** `{list(config.DEFAULT_MILESTONE_YEARS)}` (`1–5`, `6–15`, `16–25`, `26–30`) | **Demand & Grid Growth gamma:** `{config.DEMAND_GROWTH_RATE*100:.1f}%/yr` | **PV Deg omega:** `{config.PV_DEGRADATION_RATE*100:.1f}%/yr` | **BESS Fade delta:** `{config.BATTERY_FADE_RATE*100:.1f}%/yr` (2050 yr-21 replacement -> age `0, 9, 19, 9`)",
+        price_fc_line,
         f"- **Asset & Grid Limits:** Rooftop PV <= `{config.P_PV_MAX_KW:,.0f} kW` | 4-hr BESS (`K_E = 4*K_P`) <= `{config.E_MAX_KWH:,.0f} kWh` / `{config.P_MAX_KW:,.0f} kW` | Base Grid <= `{config.G_MAX_KW:,.0f} kW` | Max Export <= `{config.X_MAX_KW:,.0f} kW`",
-        f"- **Costs, Tariff & Emissions:** PV `${config.C_PV_PER_KW:,.0f}/kW` + `${config.PV_OM_PER_KW_YR:,.0f}/kW-yr` O&M | 4-hr BESS `${config.C_P_PER_KW:,.0f}/kW` + `${config.C_R_PER_KW:,.2f}/kW` (2050 replace) + `${config.BESS_OM_PER_KW_YR:,.0f}/kW-yr` O&M | OEB TOU+WMS `${config.TOU_RATES_CAD_PER_KWH['off_peak']:.3f}/${config.TOU_RATES_CAD_PER_KWH['mid_peak']:.3f}/${config.TOU_RATES_CAD_PER_KWH['on_peak']:.3f}/kWh` | Ontario Grid CO2e `{config.GRID_CO2_KG_PER_KWH:.3f} kg/kWh` | Flex `+/-{config.DEMAND_FLEX_FRAC*100:.0f}%`",
+        f"- **Costs, Tariff & Emissions:** PV `${config.C_PV_PER_KW:,.0f}/kW` + `${config.PV_OM_PER_KW_YR:,.0f}/kW-yr` O&M | 4-hr BESS `${config.C_P_PER_KW:,.0f}/kW` + `${config.C_R_PER_KW:,.2f}/kW` (2050 replace) + `${config.BESS_OM_PER_KW_YR:,.0f}/kW-yr` O&M | 2026 Base OEB TOU+WMS `${config.TOU_RATES_CAD_PER_KWH['off_peak']:.3f}/${config.TOU_RATES_CAD_PER_KWH['mid_peak']:.3f}/${config.TOU_RATES_CAD_PER_KWH['on_peak']:.3f}/kWh` | Ontario Grid CO2e `{config.GRID_CO2_KG_PER_KWH:.3f} kg/kWh` | Flex `+/-{config.DEMAND_FLEX_FRAC*100:.0f}%`",
         f"- **Validation Audit:** Core `{manifest['core_runs']}` runs (`{'ALL PASS' if manifest['all_validations_passed_core'] else 'FAIL'}`), 2D Sensitivity `{manifest['sensitivity_runs']}` runs (`{'ALL PASS' if manifest['all_validations_passed_sens'] else 'FAIL'}`), Stress `{manifest['stress_runs']}` runs (`{'ALL PASS' if manifest['all_validations_passed_stress'] else 'FAIL'}`)",
         "",
         "---",
