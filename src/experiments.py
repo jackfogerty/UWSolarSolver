@@ -1036,6 +1036,8 @@ def generate_readable_report(out_dir: Path) -> tuple[Path, Path]:
             lines.append("| " + " | ".join(str(row[c]) for c in headers) + " |")
         return "\n".join(lines)
 
+    pv_ann_mwh = df_core["expected_annual_pv_used_mwh"] + df_core["expected_annual_pv_exported_mwh"]
+    pv_life_gwh = (pv_ann_mwh * float(manifest["planning_horizon_years"])) / 1000.0
     core_view = pd.DataFrame(
         {
             "Scenario ID": df_core["experiment_id"],
@@ -1050,6 +1052,8 @@ def generate_readable_report(out_dir: Path) -> tuple[Path, Path]:
             "30-Yr Cost ($M)": (df_core["total_discounted_cost_cad"] / 1e6).map(lambda v: f"${v:,.2f}M"),
             "Savings vs MS2 Base ($M)": (df_core["savings_vs_baseline_cad"] / 1e6).map(lambda v: f"${v:+,.2f}M"),
             "CO2 (t/yr)": df_core["expected_annual_co2_tonnes"].map(lambda v: f"{v:,.0f}"),
+            "PV Output (MWh/yr)": pv_ann_mwh.map(lambda v: f"{v:,.1f}"),
+            "30-Yr PV (GWh)": pv_life_gwh.map(lambda v: f"{v:,.1f}"),
             "PV Export (MWh/yr)": df_core["expected_annual_pv_exported_mwh"].map(lambda v: f"{v:,.1f}"),
             "Valid": df_core["validation_passed"].map(lambda v: "PASS" if v else "FAIL"),
         }
@@ -1114,6 +1118,7 @@ def generate_readable_report(out_dir: Path) -> tuple[Path, Path]:
                 "Discount Rate r": df_disc["discount_rate_pct"].map(lambda v: f"{v:.1f}%"),
                 "Annuity Factor A": df_disc["annuity_factor_A"].map(lambda v: f"{v:.4f}"),
                 "PV (kW)": df_disc["k_pv_kw"].map(lambda v: f"{v:,.0f}"),
+                "PV Output (MWh/yr)": df_disc["pv_used_mwh_yr"].map(lambda v: f"{v:,.1f}"),
                 "BESS (kWh/kW)": df_disc.apply(
                     lambda r: f"{r['k_e_kwh']:,.0f}/{r['k_p_kw']:,.0f}", axis=1
                 ),
