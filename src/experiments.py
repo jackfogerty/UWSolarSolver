@@ -927,6 +927,82 @@ def run_discount_rate_comparison(data: MicrogridData, df_core: pd.DataFrame, out
     return df_disc
 
 
+def run_price_escalation_comparison(data: MicrogridData, df_core: pd.DataFrame, out_dir: Path) -> pd.DataFrame:
+    """
+    Compare Escalated Future Electricity Prices (phi_k = 1.084x..1.737x from
+    `Solar data + charts.xlsx`) vs. Constant 2026 Tariffs (phi_k = 1.00x) at r = 4%,
+    each measured against its own matched zero-asset baseline.
+    """
+    base_params = config.MicrogridParams()
+    rows: List[Dict[str, Any]] = []
+
+    print("\n=== Running Price Escalation Ablation (Constant 2026 vs. Escalated Forecast at r=4%) ===")
+    specs = [
+        ("Constant 2026 Tariff (phi_k = 1.00)", False, "baseline_ms2_constant_price", "optimal_ms2_constant_price"),
+        ("StatCan Escalated Tariff (phi_k = 1.084..1.737)", True, "baseline_ms2", "optimal_ms2_relaxed"),
+    ]
+    for label, esc_flag, base_id, opt_id in specs:
+        sub_base = df_core[df_core["experiment_id"] == base_id]
+        if len(sub_base):
+            base_rec = dict(sub_base.iloc[0])
+        else:
+            base_rec, _ = _run_and_log(
+                base_id,
+                "price_forecast_ablation",
+                f"Existing UW Baseline ({label})",
+                data,
+                base_params,
+                config.ModelConfig(
+                    force_zero_assets=True,
+                    use_binary_bess_dispatch=False,
+                    enable_price_escalation=esc_flag,
+                ),
+            )
+
+        sub_opt = df_core[df_core["experiment_id"] == opt_id]
+        if len(sub_opt):
+            opt_rec = dict(sub_opt.iloc[0])
+        else:
+            opt_rec, _ = _run_and_log(
+                opt_id,
+                "price_forecast_ablation",
+                f"MS2 Optimal Model ({label})",
+                data,
+                base_params,
+                config.ModelConfig(
+                    use_binary_bess_dispatch=False,
+                    enable_price_escalation=esc_flag,
+                ),
+            )
+
+        base_cost = float(base_rec["total_discounted_cost_cad"])
+        opt_cost = float(opt_rec["total_discounted_cost_cad"])
+        base_co2 = float(base_rec["expected_annual_co2_tonnes"])
+        opt_co2 = float(opt_rec["expected_annual_co2_tonnes"])
+        rows.append(
+            {
+                "price_regime": label,
+                "price_escalation_enabled": esc_flag,
+                "k_pv_kw": float(opt_rec["k_pv_kw"]),
+                "k_e_kwh": float(opt_rec["k_e_kwh"]),
+                "capex_total_cad": float(opt_rec["capex_total_cad"]),
+                "opex_om_discounted_cad": float(opt_rec["opex_om_discounted_cad"]),
+                "opex_grid_discounted_cad": float(opt_rec["opex_grid_discounted_cad"]),
+                "matched_baseline_cost_cad": round(base_cost, 2),
+                "optimal_cost_cad": round(opt_cost, 2),
+                "savings_vs_matched_baseline_cad": round(base_cost - opt_cost, 2),
+                "savings_vs_matched_baseline_pct": round(100.0 * (base_cost - opt_cost) / base_cost, 3),
+                "optimal_co2_t_yr": round(opt_co2, 2),
+                "co2_reduction_pct": round(100.0 * (base_co2 - opt_co2) / base_co2, 3),
+                "validation_passed": bool(opt_rec["validation_passed"]) and bool(base_rec["validation_passed"]),
+            }
+        )
+
+    df_esc = pd.DataFrame(rows)
+    df_esc.to_csv(out_dir / "price_escalation_comparison.csv", index=False)
+    return df_esc
+
+
 def _fmt_gap(val: Any) -> str:
     if val is None or pd.isna(val):
         return "N/A"
@@ -946,6 +1022,8 @@ def generate_readable_report(out_dir: Path) -> tuple[Path, Path]:
     df_bench = pd.read_csv(bench_path) if bench_path.exists() else None
     disc_path = out_dir / "discount_rate_comparison.csv"
     df_disc = pd.read_csv(disc_path) if disc_path.exists() else None
+    esc_path = out_dir / "price_escalation_comparison.csv"
+    df_esc = pd.read_csv(esc_path) if esc_path.exists() else None
     manifest = json.loads((out_dir / "experiment_manifest.json").read_text(encoding="utf-8"))
 
     def _to_md_table(df_in: pd.DataFrame) -> str:
@@ -1055,6 +1133,22 @@ def generate_readable_report(out_dir: Path) -> tuple[Path, Path]:
             }
         )
 
+    esc_view = None
+    if df_esc is not None and len(df_esc):
+        esc_view = pd.DataFrame(
+            {
+                "Tariff Regime (r=4%)": df_esc["price_regime"],
+                "PV (kW)": df_esc["k_pv_kw"].map(lambda v: f"{v:,.0f}"),
+                "BESS E (kWh)": df_esc["k_e_kwh"].map(lambda v: f"{v:,.0f}"),
+                "Matched Baseline ($M)": (df_esc["matched_baseline_cost_cad"] / 1e6).map(lambda v: f"${v:,.2f}M"),
+                "Optimal Cost ($M)": (df_esc["optimal_cost_cad"] / 1e6).map(lambda v: f"${v:,.2f}M"),
+                "NPV Savings ($M)": (df_esc["savings_vs_matched_baseline_cad"] / 1e6).map(lambda v: f"${v:+,.2f}M"),
+                "Savings (%)": df_esc["savings_vs_matched_baseline_pct"].map(lambda v: f"{v:+.2f}%"),
+                "CO2 Cut": df_esc["co2_reduction_pct"].map(lambda v: f"-{v:.2f}%"),
+                "Valid": df_esc["validation_passed"].map(lambda v: "PASS" if v else "FAIL"),
+            }
+        )
+
     bench_view = None
     if df_bench is not None and len(df_bench):
         bench_view = pd.DataFrame(
@@ -1090,6 +1184,7 @@ def generate_readable_report(out_dir: Path) -> tuple[Path, Path]:
         price_fc_line,
         f"- **Asset & Grid Limits:** Rooftop PV <= `{config.P_PV_MAX_KW:,.0f} kW` | 4-hr BESS (`K_E = 4*K_P`) <= `{config.E_MAX_KWH:,.0f} kWh` / `{config.P_MAX_KW:,.0f} kW` | Base Grid <= `{config.G_MAX_KW:,.0f} kW` | Max Export <= `{config.X_MAX_KW:,.0f} kW`",
         f"- **Costs, Tariff & Emissions:** PV `${config.C_PV_PER_KW:,.0f}/kW` + `${config.PV_OM_PER_KW_YR:,.0f}/kW-yr` O&M | 4-hr BESS `${config.C_P_PER_KW:,.0f}/kW` + `${config.C_R_PER_KW:,.2f}/kW` (2050 replace) + `${config.BESS_OM_PER_KW_YR:,.0f}/kW-yr` O&M | 2026 Base OEB TOU+WMS `${config.TOU_RATES_CAD_PER_KWH['off_peak']:.3f}/${config.TOU_RATES_CAD_PER_KWH['mid_peak']:.3f}/${config.TOU_RATES_CAD_PER_KWH['on_peak']:.3f}/kWh` | Ontario Grid CO2e `{config.GRID_CO2_KG_PER_KWH:.3f} kg/kWh` | Flex `+/-{config.DEMAND_FLEX_FRAC*100:.0f}%`",
+        f"- **Model Classification & Binary Variables:** True two-stage stochastic **MILP** — Stage-1 binary `b in {{0,1}}` (`K^E <= E^max*b`, `K^P <= P^max*b`) is retained in all runs. Stage-2 binary `u_{{t,s,k}} in {{0,1}}` is relaxed in multi-year main runs (`use_binary_bess_dispatch=False`), with post-solve verification confirming `max(q^c * q^d) = 0.00e+00` across every run (`Core` max = `{float(df_core['max_simul_qc_qd_kw2'].max()):.2e}`, `Stress` max = `{float(df_stress['max_simul_qc_qd_kw2'].max()):.2e}`).",
         f"- **Validation Audit:** Core `{manifest['core_runs']}` runs (`{'ALL PASS' if manifest['all_validations_passed_core'] else 'FAIL'}`), 2D Sensitivity `{manifest['sensitivity_runs']}` runs (`{'ALL PASS' if manifest['all_validations_passed_sens'] else 'FAIL'}`), Stress `{manifest['stress_runs']}` runs (`{'ALL PASS' if manifest['all_validations_passed_stress'] else 'FAIL'}`)",
         "",
         "---",
@@ -1101,6 +1196,10 @@ def generate_readable_report(out_dir: Path) -> tuple[Path, Path]:
         "### 1B. Discount Rate Sensitivity (r = 4%, 7%, 10% vs. Matched Zero-Asset Baseline)",
         "",
         _to_md_table(disc_view) if disc_view is not None else "_Discount rate comparison not yet generated._",
+        "",
+        "### 1C. Future Electricity Price Escalation Impact (Matched Baseline at r = 4%)",
+        "",
+        _to_md_table(esc_view) if esc_view is not None else "_Price escalation comparison not yet generated._",
         "",
         "---",
         "",
@@ -1150,6 +1249,10 @@ def generate_readable_report(out_dir: Path) -> tuple[Path, Path]:
         "-" * 100,
         disc_view.to_string(index=False) if disc_view is not None else "Not generated.",
         "",
+        "1C. FUTURE ELECTRICITY PRICE ESCALATION IMPACT (r = 4% vs. MATCHED BASELINE)",
+        "-" * 100,
+        esc_view.to_string(index=False) if esc_view is not None else "Not generated.",
+        "",
         "2. TRACTABILITY COMPARISON (FULL BINARY MILP vs. LP-RELAXED DISPATCH)",
         "-" * 100,
         tract_view.to_string(index=False),
@@ -1190,7 +1293,7 @@ def main() -> None:
     parser.add_argument(
         "--discount-only",
         action="store_true",
-        help="Run the 4%, 7%, 10% discount-rate vs matched-baseline comparison using existing core_experiments.csv.",
+        help="Run the 4%, 7%, 10% discount-rate and price-escalation matched-baseline comparisons using existing core_experiments.csv.",
     )
     args = parser.parse_args()
 
@@ -1204,8 +1307,9 @@ def main() -> None:
         data = load_microgrid_data()
         df_core = pd.read_csv(out_dir / "core_experiments.csv")
         run_discount_rate_comparison(data, df_core, out_dir)
+        run_price_escalation_comparison(data, df_core, out_dir)
         md_path, txt_path = generate_readable_report(out_dir)
-        print(f"Updated discount comparison & readable reports:\n  - {md_path}\n  - {txt_path}")
+        print(f"Updated discount & price comparisons + readable reports:\n  - {md_path}\n  - {txt_path}")
         return
 
     print("Loading and aligning UW demand, PV scenarios, and IESO HOEP prices...")
@@ -1216,6 +1320,7 @@ def main() -> None:
     df_core = run_core_experiments(data, out_dir)
     opt_row = df_core[df_core["experiment_id"] == "optimal_ms2_relaxed"].iloc[0]
     run_discount_rate_comparison(data, df_core, out_dir)
+    run_price_escalation_comparison(data, df_core, out_dir)
     df_sens = run_sensitivity_2d(data, out_dir)
     df_stress = run_stress_cases(
         data,

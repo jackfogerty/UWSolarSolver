@@ -32,6 +32,12 @@ Discount Rate r Annuity Factor A PV (kW) BESS (kWh/kW) PV+BESS CAPEX ($M) Disc. 
            7.0%          12.4090   6,977           0/0            $18.06M         $2.34M             $215.31M              $239.44M          $235.70M          $+3.74M      +1.56%             7,341  -7.61%          29.98  PASS
           10.0%           9.4269       0           0/0             $0.00M         $0.00M             $169.79M              $169.79M          $169.79M          $+0.00M      +0.00%             7,946   0.00%          31.08  PASS
 
+1C. FUTURE ELECTRICITY PRICE ESCALATION IMPACT (r = 4% vs. MATCHED BASELINE)
+----------------------------------------------------------------------------------------------------
+                           Tariff Regime (r=4%) PV (kW) BESS E (kWh) Matched Baseline ($M) Optimal Cost ($M) NPV Savings ($M) Savings (%) CO2 Cut Valid
+            Constant 2026 Tariff (phi_k = 1.00)   6,977            0              $262.11M          $257.53M          $+4.58M      +1.75%  -7.61%  PASS
+StatCan Escalated Tariff (phi_k = 1.084..1.737)   6,977            0              $360.99M          $348.02M         $+12.96M      +3.59%  -7.61%  PASS
+
 2. TRACTABILITY COMPARISON (FULL BINARY MILP vs. LP-RELAXED DISPATCH)
 ----------------------------------------------------------------------------------------------------
                     Run ID                                                        Formulation Solve Time (s) MIP Gap 30-Yr Cost ($M) Max Simul qc*qd (kW^2) Valid

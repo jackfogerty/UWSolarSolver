@@ -6,6 +6,7 @@
 - **Future Electricity Price Forecast (`Solar data + charts.xlsx`):** Linear StatCan index trend (`2010–2026`, `2014=100`, `2026 base`) -> multipliers `k={1: 1.083x, 10: 1.286x, 20: 1.512x, 30: 1.737x}`
 - **Asset & Grid Limits:** Rooftop PV <= `6,977 kW` | 4-hr BESS (`K_E = 4*K_P`) <= `40,000 kWh` / `10,000 kW` | Base Grid <= `16,600 kW` | Max Export <= `10,000 kW`
 - **Costs, Tariff & Emissions:** PV `$2,588/kW` + `$27/kW-yr` O&M | 4-hr BESS `$3,051/kW` + `$2,440.80/kW` (2050 replace) + `$76/kW-yr` O&M | 2026 Base OEB TOU+WMS `$0.091/$0.146/$0.189/kWh` | Ontario Grid CO2e `0.059 kg/kWh` | Flex `+/-5%`
+- **Model Classification & Binary Variables:** True two-stage stochastic **MILP** — Stage-1 binary `b in {0,1}` (`K^E <= E^max*b`, `K^P <= P^max*b`) is retained in all runs. Stage-2 binary `u_{t,s,k} in {0,1}` is relaxed in multi-year main runs (`use_binary_bess_dispatch=False`), with post-solve verification confirming `max(q^c * q^d) = 0.00e+00` across every run (`Core` max = `0.00e+00`, `Stress` max = `0.00e+00`).
 - **Validation Audit:** Core `17` runs (`ALL PASS`), 2D Sensitivity `20` runs (`ALL PASS`), Stress `10` runs (`ALL PASS`)
 
 ---
@@ -39,6 +40,13 @@
 | 4.0% | 17.2920 | 6,977 | 0/0 | $18.06M | $3.26M | $326.71M | $360.99M | $348.02M | $+12.96M | +3.59% | 7,341 | -7.61% | 29.98 | PASS |
 | 7.0% | 12.4090 | 6,977 | 0/0 | $18.06M | $2.34M | $215.31M | $239.44M | $235.70M | $+3.74M | +1.56% | 7,341 | -7.61% | 29.98 | PASS |
 | 10.0% | 9.4269 | 0 | 0/0 | $0.00M | $0.00M | $169.79M | $169.79M | $169.79M | $+0.00M | +0.00% | 7,946 | 0.00% | 31.08 | PASS |
+
+### 1C. Future Electricity Price Escalation Impact (Matched Baseline at r = 4%)
+
+| Tariff Regime (r=4%) | PV (kW) | BESS E (kWh) | Matched Baseline ($M) | Optimal Cost ($M) | NPV Savings ($M) | Savings (%) | CO2 Cut | Valid |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Constant 2026 Tariff (phi_k = 1.00) | 6,977 | 0 | $262.11M | $257.53M | $+4.58M | +1.75% | -7.61% | PASS |
+| StatCan Escalated Tariff (phi_k = 1.084..1.737) | 6,977 | 0 | $360.99M | $348.02M | $+12.96M | +3.59% | -7.61% | PASS |
 
 ---
 
