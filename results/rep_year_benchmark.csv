@@ -1,6 +1,6 @@
 horizon_scope,approach,operating_years_modeled,stage2_timestep_blocks,build_time_sec,solve_time_sec,total_time_sec,total_discounted_cost_cad
-"Full 8,760h","Full 8,760h — Single Static Year (no rep years)",1,26280,2.814,57.181,59.995,194708198.84
-"Full 8,760h","Full 8,760h — 4 Representative Years {1,10,20,30}",4,105120,11.613,301.482,313.095,348024568.6
-1-Week 168h,1-Week 168h — Single Static Year (no rep years),1,504,0.044,0.11,0.153,208915705.81
-1-Week 168h,"1-Week 168h — 4 Representative Years {1,10,20,30}",4,2016,0.176,0.575,0.751,274856086.16
-1-Week 168h,1-Week 168h — All 30 Individual Years {1..30} (exact),30,15120,1.59,14.315,15.905,276669013.28
+"Full 8,760h","Full 8,760h — Single Static Year (no rep years)",1,26280,2.838,58.992,61.83,199006617.47
+"Full 8,760h","Full 8,760h — 4 Representative Years {1,10,20,30}",4,105120,11.66,283.445,295.105,356405392.53
+1-Week 168h,1-Week 168h — Single Static Year (no rep years),1,504,0.044,0.131,0.175,211203389.71
+1-Week 168h,"1-Week 168h — 4 Representative Years {1,10,20,30}",4,2016,0.182,0.512,0.694,275955467.57
+1-Week 168h,1-Week 168h — All 30 Individual Years {1..30} (exact),30,15120,1.582,9.132,10.713,277721929.56

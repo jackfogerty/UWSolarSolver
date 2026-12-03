@@ -1,3 +1,3 @@
 price_regime,price_escalation_enabled,k_pv_kw,k_e_kwh,capex_total_cad,opex_om_discounted_cad,opex_grid_discounted_cad,matched_baseline_cost_cad,optimal_cost_cad,savings_vs_matched_baseline_cad,savings_vs_matched_baseline_pct,optimal_co2_t_yr,co2_reduction_pct,validation_passed
-Constant 2026 Tariff (phi_k = 1.00),False,6977.0,0.0,18056476.0,3257455.94,236216383.39,262111068.55,257530315.33,4580753.22,1.748,7341.27,7.607,True
-StatCan Escalated Tariff (phi_k = 1.084..1.737),True,6977.0,0.0,18056476.0,3257455.94,326710636.65,360988183.87,348024568.6,12963615.27,3.591,7341.27,7.607,True
+Constant 2026 Tariff (phi_k = 1.00),False,2466.452,0.0,6383177.85,1151549.21,252956991.05,262111068.55,260491718.1,1619350.45,0.618,7732.04,2.689,True
+StatCan Escalated Tariff (phi_k = 1.084..1.737),True,2466.452,0.0,6383177.85,1151549.21,348870665.47,360988183.87,356405392.53,4582791.34,1.27,7732.04,2.689,True

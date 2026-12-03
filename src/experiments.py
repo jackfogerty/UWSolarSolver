@@ -255,13 +255,18 @@ def _save_dispatch_sample(
     sub.to_csv(path, index=False)
 
 
+def _base_params(data: MicrogridData) -> config.MicrogridParams:
+    """Default parameters anchored to the 10,640 m^2 JA Solar 720W roof audit cap."""
+    return replace(config.MicrogridParams(), p_pv_max=data.audit_pv_max_kw)
+
+
 def run_core_experiments(data: MicrogridData, out_dir: Path) -> pd.DataFrame:
     """
     Run MS 2 4-representative-year experiments + discount-rate sensitivity,
     tractability comparisons, Group-of-5 additions, alternative objectives,
-    and Ontario tariff comparisons.
+    and Ontario tariff / expanded-roof comparisons.
     """
-    base_params = config.MicrogridParams()
+    base_params = _base_params(data)
     records: List[Dict[str, Any]] = []
     solutions: Dict[str, MicrogridSolution] = {}
 
@@ -476,13 +481,13 @@ def run_core_experiments(data: MicrogridData, out_dir: Path) -> pd.DataFrame:
     )
     records.append(rec)
 
-    p_audit = replace(base_params, p_pv_max=data.audit_pv_max_kw)
+    p_expanded = replace(base_params, p_pv_max=config.P_PV_EXPANDED_MAX_KW)
     rec, _ = _run_and_log(
-        "optimal_ms2_audit_roof",
+        "optimal_ms2_expanded_roof",
         "roof_audit_comparison",
-        f"MS2 r=4% + Escalated Prices, 10,640 m^2 Roof Audit ({data.audit_pv_max_kw:,.0f} kW)",
+        f"Expanded Un-Audited Roof Benchmark ({config.P_PV_EXPANDED_MAX_KW:,.0f} kW, r=4%, escalated)",
         data,
-        p_audit,
+        p_expanded,
         config.ModelConfig(use_binary_bess_dispatch=False),
     )
     records.append(rec)
@@ -506,7 +511,7 @@ def run_sensitivity_2d(data: MicrogridData, out_dir: Path) -> pd.DataFrame:
       - TOU+WMS Electricity Price Multiplier:  [1.00, 1.25, 1.50, 2.00]
     Captures both PV and 4-hr LFP BESS adoption thresholds across cost/price regimes.
     """
-    base_params = config.MicrogridParams()
+    base_params = _base_params(data)
     bess_mults = [0.20, 0.35, 0.50, 0.75, 1.00]
     price_mults = [1.00, 1.25, 1.50, 2.00]
     records: List[Dict[str, Any]] = []
@@ -562,7 +567,7 @@ def run_stress_cases(
     - Un-upgraded (frozen 16,600 kW) grid under 2.2%/yr demand growth (with/without flex)
     - Peak summer 4-hour complete outage (rho=1.0, 13:00-17:00) comparing Baseline vs. Optimal vs. Forced BESS
     """
-    base_params = config.MicrogridParams()
+    base_params = _base_params(data)
     records: List[Dict[str, Any]] = []
 
     peak_t = int(np.argmax(data.demand_kw))
@@ -775,7 +780,7 @@ def run_rep_year_benchmark(data: MicrogridData, df_core: pd.DataFrame, out_dir: 
     Record build & solve time when using representative years (4 blocks {1,10,20,30})
     vs. not using them (1 static year & all 30 individual years {1..30}).
     """
-    base_params = config.MicrogridParams()
+    base_params = _base_params(data)
     rows: List[Dict[str, Any]] = []
 
     for exp_id, label, n_yrs in [
@@ -853,7 +858,7 @@ def run_discount_rate_comparison(data: MicrogridData, df_core: pd.DataFrame, out
     Compare discount rates r in {4%, 7%, 10%} against each rate's OWN
     zero-asset UW baseline so true NPV savings and PV adoption are apples-to-apples.
     """
-    base_params = config.MicrogridParams()
+    base_params = _base_params(data)
     rows: List[Dict[str, Any]] = []
 
     print("\n=== Running Discount Rate Comparison (r = 4%, 7%, 10% vs. Matched Baseline) ===")
@@ -933,7 +938,7 @@ def run_price_escalation_comparison(data: MicrogridData, df_core: pd.DataFrame, 
     `Solar data + charts.xlsx`) vs. Constant 2026 Tariffs (phi_k = 1.00x) at r = 4%,
     each measured against its own matched zero-asset baseline.
     """
-    base_params = config.MicrogridParams()
+    base_params = _base_params(data)
     rows: List[Dict[str, Any]] = []
 
     print("\n=== Running Price Escalation Ablation (Constant 2026 vs. Escalated Forecast at r=4%) ===")
@@ -1187,7 +1192,7 @@ def generate_readable_report(out_dir: Path) -> tuple[Path, Path]:
         f"- **Planning Horizon:** `{manifest['planning_horizon_years']}` years (2030–2059) | **Real Discount Rate r:** `{manifest['discount_rate']*100:.1f}%` | **Annuity Factor A:** `{manifest['discount_factor_A']:.4f}`",
         f"- **Representative Years:** `{list(config.DEFAULT_MILESTONE_YEARS)}` (`1–5`, `6–15`, `16–25`, `26–30`) | **Demand & Grid Growth gamma:** `{config.DEMAND_GROWTH_RATE*100:.1f}%/yr` | **PV Deg omega:** `{config.PV_DEGRADATION_RATE*100:.1f}%/yr` | **BESS Fade delta:** `{config.BATTERY_FADE_RATE*100:.1f}%/yr` (2050 yr-21 replacement -> age `0, 9, 19, 9`)",
         price_fc_line,
-        f"- **Asset & Grid Limits:** Rooftop PV <= `{config.P_PV_MAX_KW:,.0f} kW` | 4-hr BESS (`K_E = 4*K_P`) <= `{config.E_MAX_KWH:,.0f} kWh` / `{config.P_MAX_KW:,.0f} kW` | Base Grid <= `{config.G_MAX_KW:,.0f} kW` | Max Export <= `{config.X_MAX_KW:,.0f} kW`",
+        f"- **Asset & Grid Limits:** Audited Rooftop PV <= `{config.P_PV_MAX_KW:,.1f} kW` (`10,640 m^2` JA Solar 720W; expanded-roof benchmark = `{config.P_PV_EXPANDED_MAX_KW:,.0f} kW`) | 4-hr BESS (`K_E = 4*K_P`) <= `{config.E_MAX_KWH:,.0f} kWh` / `{config.P_MAX_KW:,.0f} kW` | Base Grid <= `{config.G_MAX_KW:,.0f} kW` | Max Export <= `{config.X_MAX_KW:,.0f} kW`",
         f"- **Costs, Tariff & Emissions:** PV `${config.C_PV_PER_KW:,.0f}/kW` + `${config.PV_OM_PER_KW_YR:,.0f}/kW-yr` O&M | 4-hr BESS `${config.C_P_PER_KW:,.0f}/kW` + `${config.C_R_PER_KW:,.2f}/kW` (2050 replace) + `${config.BESS_OM_PER_KW_YR:,.0f}/kW-yr` O&M | 2026 Base OEB TOU+WMS `${config.TOU_RATES_CAD_PER_KWH['off_peak']:.3f}/${config.TOU_RATES_CAD_PER_KWH['mid_peak']:.3f}/${config.TOU_RATES_CAD_PER_KWH['on_peak']:.3f}/kWh` | Ontario Grid CO2e `{config.GRID_CO2_KG_PER_KWH:.3f} kg/kWh` | Flex `+/-{config.DEMAND_FLEX_FRAC*100:.0f}%`",
         f"- **Model Classification & Binary Variables:** True two-stage stochastic **MILP** — Stage-1 binary `b in {{0,1}}` (`K^E <= E^max*b`, `K^P <= P^max*b`) is retained in all runs. Stage-2 binary `u_{{t,s,k}} in {{0,1}}` is relaxed in multi-year main runs (`use_binary_bess_dispatch=False`), with post-solve verification confirming `max(q^c * q^d) = 0.00e+00` across every run (`Core` max = `{float(df_core['max_simul_qc_qd_kw2'].max()):.2e}`, `Stress` max = `{float(df_stress['max_simul_qc_qd_kw2'].max()):.2e}`).",
         f"- **Validation Audit:** Core `{manifest['core_runs']}` runs (`{'ALL PASS' if manifest['all_validations_passed_core'] else 'FAIL'}`), 2D Sensitivity `{manifest['sensitivity_runs']}` runs (`{'ALL PASS' if manifest['all_validations_passed_sens'] else 'FAIL'}`), Stress `{manifest['stress_runs']}` runs (`{'ALL PASS' if manifest['all_validations_passed_stress'] else 'FAIL'}`)",

@@ -138,17 +138,17 @@ def plot_core_comparison(results_dir: Path, fig_dir: Path) -> Path:
         "optimal_ms2_relaxed",
         "optimal_ms2_constant_price",
         "optimal_ms2_demand_flex",
-        "optimal_ms2_carbon_170",
+        "optimal_ms2_expanded_roof",
         "obj_ms2_min_grid_energy",
         "obj_ms2_min_peak_grid",
         "obj_ms2_min_carbon",
     ]
     label_map: Dict[str, str] = {
         "baseline_ms2": "MS2 Baseline\n(No PV/BESS)",
-        "optimal_ms2_relaxed": "MS2 Base\n(r=4%, Esc.)",
-        "optimal_ms2_constant_price": "MS2 Constant\n2026 Prices",
+        "optimal_ms2_relaxed": "MS2 Audited\n(2.47 MW PV)",
+        "optimal_ms2_constant_price": "Constant 2026\n(2.47 MW PV)",
         "optimal_ms2_demand_flex": "MS2 + Flex\n(±5% Shift)",
-        "optimal_ms2_carbon_170": "MS2 + Carbon\n($170/t CO2)",
+        "optimal_ms2_expanded_roof": "Expanded Roof\n(6.98 MW PV)",
         "obj_ms2_min_grid_energy": "Alt Obj:\nMin Grid MWh",
         "obj_ms2_min_peak_grid": "Alt Obj:\nMin Peak kW",
         "obj_ms2_min_carbon": "Alt Obj:\nMin Carbon",
@@ -246,12 +246,14 @@ def plot_dispatch_and_soc(results_dir: Path, fig_dir: Path) -> Path:
         alpha=0.82,
     )
     ax.plot(hrs, df_base["demand_effective_kw"] / 1e3, color="black", lw=1.6, label="Campus Demand (MW)")
-    pv_kw_est = float(df_base["pv_used_kw"].max())
+    df_core = pd.read_csv(results_dir / "core_experiments.csv")
+    base_row = df_core[df_core["experiment_id"] == "optimal_ms2_relaxed"]
+    k_pv_nameplate = float(base_row["k_pv_kw"].iloc[0]) if len(base_row) else float(df_base["pv_used_kw"].max())
     bess_kw_est = float(df_base["bess_discharge_kw"].max())
-    if pv_kw_est > 10 and bess_kw_est > 10:
-        title_a = "A. Summer Peak Dispatch (Base Optimal r=4%: Solar PV + BESS)"
-    elif pv_kw_est > 10:
-        title_a = "A. Summer Peak Dispatch (Base Optimal r=4%: Solar PV = 6,977 kW)"
+    if k_pv_nameplate > 10 and bess_kw_est > 10:
+        title_a = f"A. Summer Peak Dispatch (Base r=4%: {k_pv_nameplate:,.0f} kW PV + BESS)"
+    elif k_pv_nameplate > 10:
+        title_a = f"A. Summer Peak Dispatch (Base r=4%: {k_pv_nameplate:,.0f} kW Audited PV)"
     else:
         title_a = "A. Summer Peak Dispatch (Base Optimal r=4%)"
     ax.set_title(title_a)
@@ -328,7 +330,7 @@ def plot_sensitivity_2d(results_dir: Path, fig_dir: Path) -> Path:
     fig.suptitle("Two-Parameter Sensitivity: BESS Capital Cost vs. Electricity Price", y=0.98)
 
     specs = [
-        (axes[0], piv_pv, "YlOrBr", "A. Optimal PV Capacity (MW)", "PV (MW)", lambda v: f"{v:.1f}", True, (0.0, None)),
+        (axes[0], piv_pv, "YlOrBr", "A. Optimal PV Capacity (MW)", "PV (MW)", lambda v: f"{v:.2f}", True, (0.0, max(2.8, float(piv_pv.values.max()) * 1.1))),
         (axes[1], piv_ke, "YlGnBu", "B. Optimal BESS Energy (MWh)", "BESS (MWh)", lambda v: f"{v:.1f}", False, (0.0, max(1.0, float(piv_ke.values.max())))),
         (axes[2], piv_cost, "OrRd", "C. 30-Yr Discounted Cost ($M)", "Cost ($M)", lambda v: f"${v:.0f}M", False, (None, None)),
     ]
@@ -477,14 +479,14 @@ def plot_tractability_and_tariffs(results_dir: Path, fig_dir: Path) -> Path:
     tou_mean_cad = float(hourly_in["tou_avg_cad_kwh"].mean())
     lmp_mean_cad = float(hourly_in["lmp_avg_cad_kwh"].mean()) if "lmp_avg_cad_kwh" in hourly_in.columns else 0.060
 
-    tar_ids = ["optimal_ms2_relaxed", "optimal_ms2_constant_price", "optimal_ms2_audit_roof", "tariff_lmp"]
+    tar_ids = ["optimal_ms2_relaxed", "optimal_ms2_expanded_roof", "optimal_ms2_constant_price", "tariff_lmp"]
     sub_tar = df[df["experiment_id"].isin(tar_ids)].copy()
     sub_tar["order"] = sub_tar["experiment_id"].map({k: i for i, k in enumerate(tar_ids)})
     sub_tar = sub_tar.sort_values("order")
     tar_labels = [
-        "MS2 TOU+WMS\nr=4%, Esc. Price",
+        "Audited Base\nr=4%, Esc. Price",
+        "Expanded Roof\n6.98 MW, Esc.",
         f"Constant 2026\nTOU (${tou_mean_cad:.3f})",
-        "Roof Audit Cap\nr=4% (2.47 MW)",
         f"Hourly LMP Yr-1\n(${lmp_mean_cad:.3f}/kWh)",
     ]
     x_r = np.arange(len(sub_tar))

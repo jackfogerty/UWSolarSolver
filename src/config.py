@@ -132,8 +132,9 @@ def milestone_year_counts(
 # ---------------------------------------------------------------------------
 # Technical Capacities, Efficiencies & Degradation Rates (Updated MS 2 PDF)
 # ---------------------------------------------------------------------------
-P_PV_MAX_KW: float = 6977.0   # Rooftop solar PV upper bound (kW) (~45,352.5 m^2)
-E_MAX_KWH: float = 40000.0    # BESS energy capacity upper bound (kWh = 10,000 kW x 4 h)
+P_PV_MAX_KW: float = 2466.452           # Audited rooftop solar PV cap (kW) (10,640 m^2 JA Solar 720W)
+P_PV_EXPANDED_MAX_KW: float = 6977.0    # Un-audited expanded rooftop counterfactual cap (~45,352.5 m^2)
+E_MAX_KWH: float = 40000.0              # BESS energy capacity upper bound (kWh = 10,000 kW x 4 h)
 P_MAX_KW: float = 10000.0     # BESS power rating upper bound (kW) (Enova Power, 2026a)
 G_MAX_KW: float = 16600.0     # Base-year grid import capacity (kW); scales by (1+gamma)^(k-1)
 X_MAX_KW: float = 10000.0     # Max solar grid export (kW) (Enova Power, 2026a)
