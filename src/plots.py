@@ -130,40 +130,25 @@ def plot_input_profiles(results_dir: Path, fig_dir: Path) -> Path:
     return out
 
 
-def plot_core_comparison(results_dir: Path, fig_dir: Path) -> Path:
-    """Figure 2: Total cost breakdown, emissions, and peak grid draw across core scenarios."""
+def _plot_three_panel_comparison(
+    results_dir: Path,
+    out_path: Path,
+    selected_ids: list[str],
+    label_map: Dict[str, str],
+    suptitle: str,
+    figsize: tuple[float, float] = (14.2, 5.4),
+    show_bess_mwh_tag: bool = False,
+) -> Path:
+    """Render a 3-panel (Cost Breakdown, Annual CO2e, Peak Grid Draw) bar comparison."""
     df = pd.read_csv(results_dir / "core_experiments.csv")
-    selected_ids = [
-        "baseline_ms2",
-        "optimal_ms2_relaxed",
-        "optimal_ms2_constant_price",
-        "optimal_ms2_demand_flex",
-        "optimal_ms2_carbon_170",
-        "optimal_ms2_expanded_roof",
-        "obj_ms2_min_grid_energy",
-        "obj_ms2_min_peak_grid",
-        "obj_ms2_min_carbon",
-    ]
-    label_map: Dict[str, str] = {
-        "baseline_ms2": "No PV/BESS Baseline",
-        "optimal_ms2_relaxed": "Optimal (2.47 MW PV)",
-        "optimal_ms2_constant_price": "Fixed 2026 Tariff",
-        "optimal_ms2_demand_flex": "With ±5% Demand Flex",
-        "optimal_ms2_carbon_170": "With $170/t Carbon Price",
-        "optimal_ms2_expanded_roof": "Expanded Roof (6.98 MW)",
-        "obj_ms2_min_grid_energy": "Alt Obj: Min Grid Energy",
-        "obj_ms2_min_peak_grid": "Alt Obj: Min Peak Power",
-        "obj_ms2_min_carbon": "Alt Obj: Min Carbon",
-    }
-
     sub = df[df["experiment_id"].isin(selected_ids)].copy()
     sub["order"] = sub["experiment_id"].map({k: i for i, k in enumerate(selected_ids)})
     sub = sub.sort_values("order")
     labels = [label_map[k] for k in sub["experiment_id"]]
     x = np.arange(len(sub))
 
-    fig, axes = plt.subplots(1, 3, figsize=(17.2, 6.2))
-    fig.suptitle("Comparison of Microgrid Formulations & Alternative Objectives (30-Year Horizon)", y=0.98)
+    fig, axes = plt.subplots(1, 3, figsize=figsize)
+    fig.suptitle(suptitle, y=0.98)
 
     # Panel A: Stacked Discounted Cost Breakdown ($M)
     ax = axes[0]
@@ -175,56 +160,129 @@ def plot_core_comparison(results_dir: Path, fig_dir: Path) -> Path:
         + sub["opex_om_discounted_cad"]
     ) / 1e6
     carb = sub["carbon_cost_discounted_cad"] / 1e6
+    totals_m = cap_pv + cap_bess + opex_grid + carb
 
-    ax.bar(x, cap_pv, color="#ff9800", label="PV CAPEX")
-    ax.bar(x, cap_bess, bottom=cap_pv, color="#1976d2", label="BESS CAPEX")
-    ax.bar(x, opex_grid, bottom=cap_pv + cap_bess, color="#607d8b", label="Grid + O&M OPEX")
-    ax.bar(x, carb, bottom=cap_pv + cap_bess + opex_grid, color="#4caf50", label="Carbon Price")
+    ax.bar(x, cap_pv, width=0.58, color="#ff9800", label="PV CAPEX")
+    ax.bar(x, cap_bess, width=0.58, bottom=cap_pv, color="#1976d2", label="BESS CAPEX")
+    ax.bar(x, opex_grid, width=0.58, bottom=cap_pv + cap_bess, color="#607d8b", label="Grid + O&M OPEX")
+    if float(carb.max()) > 0.0:
+        ax.bar(x, carb, width=0.58, bottom=cap_pv + cap_bess + opex_grid, color="#4caf50", label="Carbon Price")
+
     ax.set_title("A. Total Discounted Cost Breakdown")
     ax.set_ylabel("30-Yr Present Value ($M CAD)")
     ax.set_xticks(x)
-    ax.set_xticklabels(labels, rotation=38, ha="right", rotation_mode="anchor", fontsize=8.8)
-    max_cost_m = float((cap_pv + cap_bess + opex_grid + carb).max())
-    ax.set_ylim(0, max(245.0, max_cost_m * 1.18))
+    ax.set_xticklabels(labels, fontsize=9.0)
+    max_cost_m = float(totals_m.max())
+    ax.set_ylim(0, max(245.0, max_cost_m * 1.24))
+    for xi, tot_m, b_kwh in zip(x, totals_m, sub["k_e_kwh"]):
+        tag = f"${tot_m:.1f}M"
+        if show_bess_mwh_tag and b_kwh > 100.0:
+            tag += f"\n({b_kwh / 1e3:.0f} MWh)"
+        ax.text(xi, tot_m + max_cost_m * 0.015, tag, ha="center", va="bottom", fontsize=8.0, fontweight="bold")
     ax.legend(loc="upper left", ncol=2, fontsize=8)
 
-    # Panel B: Annual Carbon Emissions & PV Self-Supply
+    # Panel B: Annual Carbon Emissions
     ax = axes[1]
-    bars = ax.bar(x, sub["expected_annual_co2_tonnes"], color="#2e7d32", alpha=0.85)
+    bars = ax.bar(x, sub["expected_annual_co2_tonnes"], width=0.58, color="#2e7d32", alpha=0.85)
     ax.set_title("B. Expected Annual Grid Emissions")
     ax.set_ylabel("Annual CO2e (tonnes/yr)")
     max_co2 = float(sub["expected_annual_co2_tonnes"].max())
     ax.set_ylim(0, max(4400.0, max_co2 * 1.15))
     ax.set_xticks(x)
-    ax.set_xticklabels(labels, rotation=38, ha="right", rotation_mode="anchor", fontsize=8.8)
-    for bar, pct in zip(bars, sub["co2_reduction_vs_baseline_pct"]):
-        if abs(pct) > 0.05:
-            ax.text(
-                bar.get_x() + bar.get_width() / 2,
-                bar.get_height() + max_co2 * 0.015,
-                f"-{pct:.1f}%",
-                ha="center",
-                va="bottom",
-                fontsize=7.8,
-                fontweight="bold",
-            )
+    ax.set_xticklabels(labels, fontsize=9.0)
+    for bar, co2_t, pct in zip(bars, sub["expected_annual_co2_tonnes"], sub["co2_reduction_vs_baseline_pct"]):
+        label_co2 = f"{co2_t:,.0f} t\n(-{pct:.1f}%)" if abs(pct) > 0.05 else f"{co2_t:,.0f} t"
+        ax.text(
+            bar.get_x() + bar.get_width() / 2,
+            bar.get_height() + max_co2 * 0.012,
+            label_co2,
+            ha="center",
+            va="bottom",
+            fontsize=8.0,
+            fontweight="bold",
+        )
 
-    # Panel C: Peak Grid Import & Installed BESS Size
+    # Panel C: Peak Grid Import vs. Year-30 Scaled Grid Limit
     ax = axes[2]
-    ax.bar(x, sub["g_peak_kw"] / 1e3, color="#c62828", alpha=0.85, label="Peak Grid Draw (MW)")
-    ax.axhline(config.G_MAX_KW / 1e3, color="black", ls="--", lw=1.2, label="Yr-1 Grid Limit (16.6 MW)")
+    peaks_mw = sub["g_peak_kw"] / 1e3
+    yr30_limit_mw = (config.G_MAX_KW / 1e3) * (
+        (1.0 + config.DEMAND_GROWTH_RATE) ** (config.PLANNING_HORIZON_YEARS - 1)
+    )
+    bars_p = ax.bar(x, peaks_mw, width=0.58, color="#c62828", alpha=0.85, label="Peak Grid Draw (MW)")
+    ax.axhline(
+        yr30_limit_mw,
+        color="black",
+        ls="--",
+        lw=1.3,
+        label=f"Yr-30 Grid Limit ({yr30_limit_mw:.2f} MW)",
+    )
     ax.set_title("C. Peak Provincial Grid Power Draw (30-Yr Max)")
     ax.set_ylabel("Peak Grid Draw (MW)")
-    ax.set_ylim(0, max(18.5, float((sub["g_peak_kw"] / 1e3).max()) * 1.12))
+    max_pk = max(float(peaks_mw.max()), yr30_limit_mw)
+    ax.set_ylim(0, max(18.5, max_pk * 1.14))
     ax.set_xticks(x)
-    ax.set_xticklabels(labels, rotation=38, ha="right", rotation_mode="anchor", fontsize=8.8)
+    ax.set_xticklabels(labels, fontsize=9.0)
+    for bar, pk in zip(bars_p, peaks_mw):
+        ax.text(
+            bar.get_x() + bar.get_width() / 2,
+            bar.get_height() - max_pk * 0.035,
+            f"{pk:.1f} MW",
+            ha="center",
+            va="top",
+            fontsize=8.2,
+            fontweight="bold",
+            color="white",
+        )
     ax.legend(loc="lower right", fontsize=8)
 
-    plt.tight_layout(rect=[0, 0, 1, 0.94])
-    out = fig_dir / "02_core_comparison.png"
-    fig.savefig(out, dpi=300)
+    plt.tight_layout(rect=[0, 0, 1, 0.93])
+    fig.savefig(out_path, dpi=300)
     plt.close(fig)
-    return out
+    return out_path
+
+
+def plot_core_comparison(results_dir: Path, fig_dir: Path) -> Path:
+    """Figure 2: Core comparison across Baseline, Base Optimal (2.47 MW PV), and Carbon Price."""
+    return _plot_three_panel_comparison(
+        results_dir=results_dir,
+        out_path=fig_dir / "02_core_comparison.png",
+        selected_ids=[
+            "baseline_ms2",
+            "optimal_ms2_relaxed",
+            "optimal_ms2_carbon_170",
+        ],
+        label_map={
+            "baseline_ms2": "No PV/BESS\nBaseline",
+            "optimal_ms2_relaxed": "Optimal\n(2.47 MW PV)",
+            "optimal_ms2_carbon_170": "With $170/t\nCarbon Price",
+        },
+        suptitle="Core Microgrid Comparison: Baseline, Optimal PV & Carbon Pricing (30-Year Horizon)",
+        figsize=(14.0, 5.4),
+        show_bess_mwh_tag=False,
+    )
+
+
+def plot_alternative_objectives(results_dir: Path, fig_dir: Path) -> Path:
+    """Figure 7: Comparison of alternative optimization objectives vs. base cost minimization."""
+    return _plot_three_panel_comparison(
+        results_dir=results_dir,
+        out_path=fig_dir / "07_alternative_objectives.png",
+        selected_ids=[
+            "optimal_ms2_relaxed",
+            "obj_ms2_min_grid_energy",
+            "obj_ms2_min_peak_grid",
+            "obj_ms2_min_carbon",
+        ],
+        label_map={
+            "optimal_ms2_relaxed": "Min Cost\n(Base Optimal)",
+            "obj_ms2_min_grid_energy": "Min Grid\nEnergy",
+            "obj_ms2_min_peak_grid": "Min Peak\nPower",
+            "obj_ms2_min_carbon": "Min Carbon\nEmissions",
+        },
+        suptitle="Alternative Optimization Objectives vs. Cost Minimization (30-Year Horizon)",
+        figsize=(14.8, 5.5),
+        show_bess_mwh_tag=True,
+    )
 
 
 def plot_dispatch_and_soc(results_dir: Path, fig_dir: Path) -> Path:
@@ -530,6 +588,7 @@ def main() -> None:
         plot_sensitivity_2d(results_dir, fig_dir),
         plot_resilience_and_stress(results_dir, fig_dir),
         plot_tractability_and_tariffs(results_dir, fig_dir),
+        plot_alternative_objectives(results_dir, fig_dir),
     ]
     print("Generated figures:")
     for p in generated:
