@@ -138,20 +138,22 @@ def plot_core_comparison(results_dir: Path, fig_dir: Path) -> Path:
         "optimal_ms2_relaxed",
         "optimal_ms2_constant_price",
         "optimal_ms2_demand_flex",
+        "optimal_ms2_carbon_170",
         "optimal_ms2_expanded_roof",
         "obj_ms2_min_grid_energy",
         "obj_ms2_min_peak_grid",
         "obj_ms2_min_carbon",
     ]
     label_map: Dict[str, str] = {
-        "baseline_ms2": "MS2 Baseline\n(No PV/BESS)",
-        "optimal_ms2_relaxed": "MS2 Audited\n(2.47 MW PV)",
-        "optimal_ms2_constant_price": "Constant 2026\n(2.47 MW PV)",
-        "optimal_ms2_demand_flex": "MS2 + Flex\n(±5% Shift)",
-        "optimal_ms2_expanded_roof": "Expanded Roof\n(6.98 MW PV)",
-        "obj_ms2_min_grid_energy": "Alt Obj:\nMin Grid MWh",
-        "obj_ms2_min_peak_grid": "Alt Obj:\nMin Peak kW",
-        "obj_ms2_min_carbon": "Alt Obj:\nMin Carbon",
+        "baseline_ms2": "No PV/BESS Baseline",
+        "optimal_ms2_relaxed": "Optimal (2.47 MW PV)",
+        "optimal_ms2_constant_price": "Fixed 2026 Tariff",
+        "optimal_ms2_demand_flex": "With ±5% Demand Flex",
+        "optimal_ms2_carbon_170": "With $170/t Carbon Price",
+        "optimal_ms2_expanded_roof": "Expanded Roof (6.98 MW)",
+        "obj_ms2_min_grid_energy": "Alt Obj: Min Grid Energy",
+        "obj_ms2_min_peak_grid": "Alt Obj: Min Peak Power",
+        "obj_ms2_min_carbon": "Alt Obj: Min Carbon",
     }
 
     sub = df[df["experiment_id"].isin(selected_ids)].copy()
@@ -160,24 +162,28 @@ def plot_core_comparison(results_dir: Path, fig_dir: Path) -> Path:
     labels = [label_map[k] for k in sub["experiment_id"]]
     x = np.arange(len(sub))
 
-    fig, axes = plt.subplots(1, 3, figsize=(15.5, 5.4))
-    fig.suptitle("Comparison of Microgrid Formulations & Alternative Objectives (30-Year Horizon)", y=0.99)
+    fig, axes = plt.subplots(1, 3, figsize=(17.2, 6.2))
+    fig.suptitle("Comparison of Microgrid Formulations & Alternative Objectives (30-Year Horizon)", y=0.98)
 
     # Panel A: Stacked Discounted Cost Breakdown ($M)
     ax = axes[0]
     cap_pv = sub["capex_pv_cad"] / 1e6
     cap_bess = sub["capex_bess_cad"] / 1e6
-    opex_grid = (sub["opex_grid_discounted_cad"] + sub["opex_deg_discounted_cad"]) / 1e6
+    opex_grid = (
+        sub["opex_grid_discounted_cad"]
+        + sub["opex_deg_discounted_cad"]
+        + sub["opex_om_discounted_cad"]
+    ) / 1e6
     carb = sub["carbon_cost_discounted_cad"] / 1e6
 
     ax.bar(x, cap_pv, color="#ff9800", label="PV CAPEX")
     ax.bar(x, cap_bess, bottom=cap_pv, color="#1976d2", label="BESS CAPEX")
-    ax.bar(x, opex_grid, bottom=cap_pv + cap_bess, color="#607d8b", label="Grid + Deg OPEX")
+    ax.bar(x, opex_grid, bottom=cap_pv + cap_bess, color="#607d8b", label="Grid + O&M OPEX")
     ax.bar(x, carb, bottom=cap_pv + cap_bess + opex_grid, color="#4caf50", label="Carbon Price")
     ax.set_title("A. Total Discounted Cost Breakdown")
     ax.set_ylabel("30-Yr Present Value ($M CAD)")
     ax.set_xticks(x)
-    ax.set_xticklabels(labels, rotation=28, ha="right", fontsize=8.5)
+    ax.set_xticklabels(labels, rotation=38, ha="right", rotation_mode="anchor", fontsize=8.8)
     max_cost_m = float((cap_pv + cap_bess + opex_grid + carb).max())
     ax.set_ylim(0, max(245.0, max_cost_m * 1.18))
     ax.legend(loc="upper left", ncol=2, fontsize=8)
@@ -190,7 +196,7 @@ def plot_core_comparison(results_dir: Path, fig_dir: Path) -> Path:
     max_co2 = float(sub["expected_annual_co2_tonnes"].max())
     ax.set_ylim(0, max(4400.0, max_co2 * 1.15))
     ax.set_xticks(x)
-    ax.set_xticklabels(labels, rotation=28, ha="right", fontsize=8.5)
+    ax.set_xticklabels(labels, rotation=38, ha="right", rotation_mode="anchor", fontsize=8.8)
     for bar, pct in zip(bars, sub["co2_reduction_vs_baseline_pct"]):
         if abs(pct) > 0.05:
             ax.text(
@@ -211,7 +217,7 @@ def plot_core_comparison(results_dir: Path, fig_dir: Path) -> Path:
     ax.set_ylabel("Peak Grid Draw (MW)")
     ax.set_ylim(0, max(18.5, float((sub["g_peak_kw"] / 1e3).max()) * 1.12))
     ax.set_xticks(x)
-    ax.set_xticklabels(labels, rotation=28, ha="right", fontsize=8.5)
+    ax.set_xticklabels(labels, rotation=38, ha="right", rotation_mode="anchor", fontsize=8.8)
     ax.legend(loc="lower right", fontsize=8)
 
     plt.tight_layout(rect=[0, 0, 1, 0.94])
@@ -366,22 +372,22 @@ def plot_resilience_and_stress(results_dir: Path, fig_dir: Path) -> Path:
     df_out_base = pd.read_csv(results_dir / "dispatch" / "dispatch_stress_outage4h_baseline_window.csv")
     df_out_res = pd.read_csv(results_dir / "dispatch" / "dispatch_stress_outage4h_resilient_bess_window.csv")
 
-    fig, axes = plt.subplots(1, 2, figsize=(15.5, 5.5))
+    fig, axes = plt.subplots(1, 2, figsize=(16.0, 6.0))
     fig.suptitle("Resilience & Stress Analysis: Constrained Grid, Demand Growth & 4-Hr Outage", y=0.98)
 
     # Panel A: Unserved Energy & BESS Sizing across Stress Cases
     ax = axes[0]
     short_names = {
-        "ms2_resilience_rho0": "MS2 Fixed\n(rho=0%)",
-        "ms2_resilience_rho25": "MS2 Fixed\n(rho=25%)",
-        "ms2_resilience_rho50": "MS2 Fixed\n(rho=50%)",
-        "stress_grid70_baseline": "70% Grid\nBaseline",
-        "stress_grid70_optimal": "70% Grid\nOptimal",
-        "stress_frozen_grid_growth": "Frozen Grid\n+ Growth",
-        "stress_frozen_grid_growth_flex": "Frozen Grid\n+ Flex (±5%)",
-        "stress_outage4h_baseline": "4h Outage\nBaseline",
-        "stress_outage4h_optimal": "4h Outage\nOptimal",
-        "stress_outage4h_resilient_bess": "4h Outage\nResilient BESS",
+        "ms2_resilience_rho0": "Peak Test: 0% Grid Loss",
+        "ms2_resilience_rho25": "Peak Test: 25% Grid Loss",
+        "ms2_resilience_rho50": "Peak Test: 50% Grid Loss",
+        "stress_grid70_baseline": "70% Grid Cap (Baseline)",
+        "stress_grid70_optimal": "70% Grid Cap (PV + BESS)",
+        "stress_frozen_grid_growth": "Frozen 16.6 MW + Growth",
+        "stress_frozen_grid_growth_flex": "Frozen Grid + ±5% Flex",
+        "stress_outage4h_baseline": "4-Hr Full Outage (Baseline)",
+        "stress_outage4h_optimal": "4-Hr Outage (2.47 MW PV)",
+        "stress_outage4h_resilient_bess": "4-Hr Outage (PV + 25 MWh)",
     }
     x = np.arange(len(df_stress))
     w = 0.38
@@ -395,7 +401,7 @@ def plot_resilience_and_stress(results_dir: Path, fig_dir: Path) -> Path:
     ax_r.set_ylabel("BESS Capacity (MWh)", color="#1976d2")
     ax_r.set_ylim(0, max(29.5, float((df_stress["k_e_kwh"] / 1e3).max()) * 1.2))
     ax.set_xticks(x)
-    ax.set_xticklabels([short_names.get(i, i) for i in df_stress["experiment_id"]], rotation=25, ha="right", fontsize=8.5)
+    ax.set_xticklabels([short_names.get(i, i) for i in df_stress["experiment_id"]], rotation=38, ha="right", rotation_mode="anchor", fontsize=8.5)
     h1, l1 = ax.get_legend_handles_labels()
     h2, l2 = ax_r.get_legend_handles_labels()
     ax.legend(h1 + h2, l1 + l2, loc="upper right", fontsize=8)
