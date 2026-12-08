@@ -138,6 +138,7 @@ def _plot_three_panel_comparison(
     suptitle: str,
     figsize: tuple[float, float] = (14.2, 5.4),
     show_bess_mwh_tag: bool = False,
+    high_precision: bool = False,
 ) -> Path:
     """Render a 3-panel (Cost Breakdown, Annual CO2e, Peak Grid Draw) bar comparison."""
     df = pd.read_csv(results_dir / "core_experiments.csv")
@@ -175,10 +176,18 @@ def _plot_three_panel_comparison(
     max_cost_m = float(totals_m.max())
     ax.set_ylim(0, max(245.0, max_cost_m * 1.24))
     for xi, tot_m, b_kwh in zip(x, totals_m, sub["k_e_kwh"]):
-        tag = f"${tot_m:.1f}M"
+        tag = f"${tot_m:.2f}M" if high_precision else f"${tot_m:.1f}M"
         if show_bess_mwh_tag and b_kwh > 100.0:
             tag += f"\n({b_kwh / 1e3:.0f} MWh)"
-        ax.text(xi, tot_m + max_cost_m * 0.015, tag, ha="center", va="bottom", fontsize=8.0, fontweight="bold")
+        ax.text(
+            xi,
+            tot_m + max_cost_m * 0.015,
+            tag,
+            ha="center",
+            va="bottom",
+            fontsize=7.6 if high_precision else 8.0,
+            fontweight="bold",
+        )
     ax.legend(loc="upper left", ncol=2, fontsize=8)
 
     # Panel B: Annual Carbon Emissions
@@ -191,14 +200,17 @@ def _plot_three_panel_comparison(
     ax.set_xticks(x)
     ax.set_xticklabels(labels, fontsize=9.0)
     for bar, co2_t, pct in zip(bars, sub["expected_annual_co2_tonnes"], sub["co2_reduction_vs_baseline_pct"]):
-        label_co2 = f"{co2_t:,.0f} t\n(-{pct:.1f}%)" if abs(pct) > 0.05 else f"{co2_t:,.0f} t"
+        if high_precision:
+            label_co2 = f"{co2_t:,.2f} t\n(-{pct:.3f}%)" if abs(pct) > 0.05 else f"{co2_t:,.2f} t"
+        else:
+            label_co2 = f"{co2_t:,.0f} t\n(-{pct:.1f}%)" if abs(pct) > 0.05 else f"{co2_t:,.0f} t"
         ax.text(
             bar.get_x() + bar.get_width() / 2,
             bar.get_height() + max_co2 * 0.012,
             label_co2,
             ha="center",
             va="bottom",
-            fontsize=8.0,
+            fontsize=7.6 if high_precision else 8.0,
             fontweight="bold",
         )
 
@@ -223,13 +235,14 @@ def _plot_three_panel_comparison(
     ax.set_xticks(x)
     ax.set_xticklabels(labels, fontsize=9.0)
     for bar, pk in zip(bars_p, peaks_mw):
+        pk_str = f"{pk:.2f} MW" if high_precision else f"{pk:.1f} MW"
         ax.text(
             bar.get_x() + bar.get_width() / 2,
             bar.get_height() - max_pk * 0.035,
-            f"{pk:.1f} MW",
+            pk_str,
             ha="center",
             va="top",
-            fontsize=8.2,
+            fontsize=7.8 if high_precision else 8.2,
             fontweight="bold",
             color="white",
         )
@@ -280,8 +293,9 @@ def plot_alternative_objectives(results_dir: Path, fig_dir: Path) -> Path:
             "obj_ms2_min_carbon": "Min Carbon\nEmissions",
         },
         suptitle="Alternative Optimization Objectives vs. Cost Minimization (30-Year Horizon)",
-        figsize=(14.8, 5.5),
+        figsize=(15.6, 5.6),
         show_bess_mwh_tag=True,
+        high_precision=True,
     )
 
 
